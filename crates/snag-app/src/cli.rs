@@ -18,6 +18,10 @@ struct Args {
     /// Wait this many milliseconds before capturing.
     #[arg(long, global = true, value_name = "MS")]
     delay: Option<u64>,
+
+    /// Copy or save the selected region on mouse release (GUI only).
+    #[arg(long, global = true)]
+    accept_on_select: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -34,6 +38,7 @@ pub enum Command {
         output: Option<PathBuf>,
         copy: bool,
         delay_ms: Option<u64>,
+        accept_on_select: bool,
     },
     ServeClipboard,
     Full {
@@ -71,7 +76,14 @@ impl Command {
                 output: args.output,
                 copy: args.copy,
                 delay_ms: args.delay,
+                accept_on_select: args.accept_on_select,
             });
+        }
+        if args.accept_on_select {
+            return Err(Args::command().error(
+                ErrorKind::ArgumentConflict,
+                "--accept-on-select requires the overlay",
+            ));
         }
         let destination = match (args.output, args.copy) {
             (Some(path), copy) => Destination::File { path, copy },
@@ -106,7 +118,8 @@ mod tests {
             Command::Gui {
                 output: None,
                 copy: false,
-                delay_ms: None
+                delay_ms: None,
+                accept_on_select: false,
             }
         );
         assert_eq!(
@@ -115,7 +128,8 @@ mod tests {
             Command::Gui {
                 output: Some("shot".into()),
                 copy: true,
-                delay_ms: Some(2)
+                delay_ms: Some(2),
+                accept_on_select: false,
             }
         );
         let cmd =
@@ -134,11 +148,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_accept_on_select_in_both_overlay_invocations() {
+        for args in [
+            &["snag", "--accept-on-select"][..],
+            &["snag", "gui", "--accept-on-select"],
+            &["snag", "--accept-on-select", "gui"],
+        ] {
+            assert_eq!(
+                Command::parse_from(args).unwrap(),
+                Command::Gui {
+                    output: None,
+                    copy: false,
+                    delay_ms: None,
+                    accept_on_select: true,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn invalid_arguments_exit_two() {
         for args in [
             &["snag", "full"][..],
             &["snag", "--delay", "soon"],
             &["snag", "full", "--delay", "-1", "--copy"],
+            &["snag", "full", "--copy", "--accept-on-select"],
         ] {
             assert_eq!(Command::parse_from(args).unwrap_err().exit_code(), 2);
         }

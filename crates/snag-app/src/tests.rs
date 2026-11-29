@@ -6,12 +6,14 @@ use crate::{
 use snag_core::{
     config::Config,
     export::{decode_png, encode_png},
-    geometry::{PixelRect, ScaleFactor},
+    geometry::{PixelRect, Point, ScaleFactor},
     image::RgbaImage,
+    overlay::{Key, Overlay},
     platform::{
         CaptureError, ClipboardBackend, ClipboardError, FakeCapture, MemoryClipboard, Screenshot,
     },
     toolbar::Action,
+    view::View,
 };
 use std::{
     env, fs, io,
@@ -23,7 +25,11 @@ use std::{
 
 struct Unused;
 impl OverlayWindow for Unused {
-    fn choose(self, _: &Screenshot) -> Result<Choice, Box<dyn std::error::Error>> {
+    fn choose(
+        self,
+        _: &Screenshot,
+        _: Option<Action>,
+    ) -> Result<Choice, Box<dyn std::error::Error>> {
         panic!("unexpected overlay")
     }
 }
@@ -37,7 +43,12 @@ impl SaveDialog for Unused {
     }
 }
 impl OverlayWindow for Choice {
-    fn choose(self, _: &Screenshot) -> Result<Choice, Box<dyn std::error::Error>> {
+    fn choose(
+        self,
+        _: &Screenshot,
+        accept_on_select: Option<Action>,
+    ) -> Result<Choice, Box<dyn std::error::Error>> {
+        assert_eq!(accept_on_select, None);
         Ok(self)
     }
 }
@@ -244,6 +255,7 @@ fn gui_copy_encodes_the_selected_capture_pixels_and_honors_delay() {
                 output: None,
                 copy: false,
                 delay_ms,
+                accept_on_select: false,
             },
             &config,
             &mut capture,
@@ -275,6 +287,7 @@ fn gui_save_uses_output_or_the_selected_path_and_can_also_copy() {
         output,
         copy,
         delay_ms: None,
+        accept_on_select: false,
     };
     let save = || choice(Action::Save, crop);
     run(
@@ -401,6 +414,7 @@ fn cancelling_the_overlay_or_dialog_preserves_destinations() {
                 output,
                 copy: true,
                 delay_ms: None,
+                accept_on_select: false,
             },
             &Config::default(),
             &mut capture,
@@ -414,6 +428,98 @@ fn cancelling_the_overlay_or_dialog_preserves_destinations() {
         assert_eq!(fs::read(&path).unwrap(), b"original");
         assert_eq!(clipboard.png(), Some(&b"previous"[..]));
     }
+}
+
+struct SelectRegion {
+    cancel: bool,
+}
+
+impl OverlayWindow for SelectRegion {
+    fn choose(
+        self,
+        shot: &Screenshot,
+        accept_on_select: Option<Action>,
+    ) -> Result<Choice, Box<dyn std::error::Error>> {
+        let capture = (shot.image.width(), shot.image.height());
+        let view = View::fit(capture, (4, 2)).unwrap();
+        let mut overlay =
+            Overlay::new(view, ScaleFactor::ONE).with_accept_on_select(accept_on_select);
+        overlay.pointer_moved(Point { x: 0., y: 0. });
+        overlay.press();
+        overlay.pointer_moved(Point { x: 2., y: 1. });
+        let (_, action) = if self.cancel {
+            overlay.key(Key::Escape)
+        } else {
+            overlay.release()
+        };
+        Ok(Choice {
+            action: action.expect("gesture should finish the overlay"),
+            crop: overlay.crop(),
+            annotations: overlay.into_document(),
+        })
+    }
+}
+
+#[test]
+fn gui_accept_on_select_delivers_the_crop_to_the_requested_destinations() {
+    let dir = TempDir::new();
+    let shot = screenshot();
+    let expected = encode_png(&shot.image, PixelRect::new(0, 0, 1, 1)).unwrap();
+    let mut capture = FakeCapture::new(Ok(shot));
+    for (save, copy) in [(false, false), (false, true), (true, false), (true, true)] {
+        let path = dir.0.join(format!("shot-{save}-{copy}.png"));
+        let mut clipboard = MemoryClipboard::default();
+        run(
+            Command::Gui {
+                output: save.then(|| path.clone()),
+                copy,
+                delay_ms: None,
+                accept_on_select: true,
+            },
+            &Config::default(),
+            &mut capture,
+            &mut clipboard,
+            SelectRegion { cancel: false },
+            Unused,
+            Clock::system(|_| {}),
+        )
+        .unwrap();
+        assert_eq!(
+            clipboard.png(),
+            (!save || copy).then_some(expected.as_slice())
+        );
+        if save {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        } else {
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn gui_accept_on_select_escape_preserves_file_and_clipboard() {
+    let dir = TempDir::new();
+    let path = dir.0.join("existing.png");
+    fs::write(&path, b"original").unwrap();
+    let mut clipboard = MemoryClipboard::default();
+    clipboard.set_png(b"previous").unwrap();
+    let result = run(
+        Command::Gui {
+            output: Some(path.clone()),
+            copy: true,
+            delay_ms: None,
+            accept_on_select: true,
+        },
+        &Config::default(),
+        &mut FakeCapture::new(Ok(screenshot())),
+        &mut clipboard,
+        SelectRegion { cancel: true },
+        Unused,
+        Clock::system(|_| {}),
+    );
+    assert!(matches!(result, Err(RunError::Cancelled)));
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    assert_eq!(clipboard.png(), Some(&b"previous"[..]));
 }
 
 #[test]
@@ -477,12 +583,7 @@ fn launcher_reports_helper_errors_and_silent_exit() {
 
 #[test]
 fn gui_copy_and_save_deliver_the_drawn_annotation_in_the_crop() {
-    use snag_core::{
-        annotation::Tool,
-        geometry::Point,
-        overlay::{Key, Overlay},
-        view::View,
-    };
+    use snag_core::annotation::Tool;
     let image = RgbaImage::new(128, 96, [15, 25, 35, 255].repeat(128 * 96)).unwrap();
     let mut capture = FakeCapture::new(Ok(Screenshot {
         image,
@@ -512,6 +613,7 @@ fn gui_copy_and_save_deliver_the_drawn_annotation_in_the_crop() {
                 output: Some(file.clone()),
                 copy: false,
                 delay_ms: None,
+                accept_on_select: false,
             },
             &Config::default(),
             &mut capture,

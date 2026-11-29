@@ -39,6 +39,7 @@ pub struct Overlay {
     monitors: Vec<MonitorView>,
     // The monitor under the pointer, else the one last given keyboard focus.
     active: usize,
+    accept_on_select: Option<Action>,
     selection: Option<Selection>,
     pointer: Option<(usize, Point)>,
     drag: Option<(usize, PixelPoint, Drag)>,
@@ -79,6 +80,7 @@ impl Overlay {
         Self {
             monitors,
             active: 0,
+            accept_on_select: None,
             selection: None,
             pointer: None,
             drag: None,
@@ -92,6 +94,16 @@ impl Overlay {
             caret: 0,
             selected: None,
         }
+    }
+
+    /// Hide the toolbar and emit the given action when a nonempty crop is released.
+    pub fn with_accept_on_select(mut self, action: Option<Action>) -> Self {
+        self.accept_on_select = action;
+        self
+    }
+
+    pub fn accept_on_select(&self) -> Option<Action> {
+        self.accept_on_select
     }
 
     pub fn set_view(&mut self, view: View, scale: ScaleFactor) -> bool {
@@ -158,7 +170,7 @@ impl Overlay {
     /// The toolbar is drawn on one monitor: the active one when it shows part of the
     /// region, else the one showing the region's bottom-right corner.
     pub fn toolbar_at(&self, monitor: usize) -> Option<Toolbar> {
-        if self.drag.is_some() {
+        if self.accept_on_select.is_some() || self.drag.is_some() {
             return None;
         }
         let MonitorView { view, scale } = self.monitors[monitor];
@@ -391,6 +403,10 @@ impl Overlay {
     pub fn release(&mut self) -> (bool, Option<Action>) {
         let redraw = self.drag.is_some() && self.selection.is_some();
         match self.drag.take().map(|(_, _, d)| d) {
+            Some(Drag::New(previous)) if self.accept_on_select.is_some() => {
+                let has_crop = self.selection.is_some() && self.selection != previous;
+                return (false, self.accept_on_select.filter(|_| has_crop));
+            }
             Some(Drag::Draw) => self.commit_draft(),
             Some(Drag::Annotation { index, origin }) => {
                 let to = self.document.layers[index].offset;
@@ -541,8 +557,10 @@ impl Overlay {
         if !self.is_typing() {
             self.draft = None;
         }
-        if let Drag::Annotation { index, origin } = drag {
-            self.document.layers[index].offset = origin;
+        match drag {
+            Drag::Annotation { index, origin } => self.document.layers[index].offset = origin,
+            Drag::New(previous) if self.accept_on_select.is_some() => self.selection = previous,
+            _ => {}
         }
         true
     }
@@ -591,6 +609,46 @@ mod tests {
         overlay.pointer_moved(end);
         assert!(overlay.toolbar().is_none());
         assert_eq!(overlay.release().1, None);
+    }
+
+    #[test]
+    fn accept_on_select_releases_a_crop_across_monitors_without_showing_a_toolbar() {
+        let mut overlay = two_monitors().with_accept_on_select(Some(Action::Copy));
+        assert!(overlay.toolbar_at(0).is_none());
+        overlay.pointer_moved_at(0, at(500, 100));
+        overlay.press();
+        overlay.pointer_moved_at(1, at(500, 300));
+        assert!(!overlay.cancel_gesture_for(1));
+        assert_eq!(overlay.release(), (false, Some(Action::Copy)));
+        assert_eq!(overlay.crop(), Some(rect(500, 100, 2000, 600)));
+        assert!(overlay.toolbar_at(1).is_none());
+    }
+
+    #[test]
+    fn accept_on_select_ignores_empty_and_interrupted_drags() {
+        let mut overlay = canvas().with_accept_on_select(Some(Action::Save));
+        let start = at(100, 100);
+        let end = at(300, 200);
+        for points in [&[][..], &[at(300, 100)], &[end, start]] {
+            overlay.pointer_moved(start);
+            overlay.press();
+            for &point in points {
+                overlay.pointer_moved(point);
+            }
+            assert_eq!(overlay.release().1, None);
+            assert_eq!(overlay.crop(), None);
+            assert!(overlay.toolbar().is_none());
+        }
+
+        overlay.pointer_moved(start);
+        overlay.press();
+        overlay.pointer_moved(end);
+        assert!(overlay.crop().is_some());
+        assert!(overlay.cancel_gesture_for(0));
+        assert_eq!(overlay.release().1, None);
+        assert_eq!(overlay.crop(), None);
+        drag(&mut overlay, end, end);
+        assert_eq!(overlay.crop(), None);
     }
 
     #[test]

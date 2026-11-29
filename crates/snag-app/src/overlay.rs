@@ -32,11 +32,16 @@ use winit::{
 pub struct FullscreenOverlay;
 
 impl OverlayWindow for FullscreenOverlay {
-    fn choose(self, shot: &Screenshot) -> Result<Choice, Box<dyn Error>> {
+    fn choose(
+        self,
+        shot: &Screenshot,
+        accept_on_select: Option<Action>,
+    ) -> Result<Choice, Box<dyn Error>> {
         let capture = (shot.image.width(), shot.image.height());
         let mut app = App {
             capture,
-            model: Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE),
+            model: Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE)
+                .with_accept_on_select(accept_on_select),
             backdrop: Backdrop::new(&shot.image),
             context: None,
             slots: Vec::new(),
@@ -190,7 +195,9 @@ impl App<'_> {
             ));
             slots.push(slot);
         }
-        self.model = Overlay::new_monitors(views).ok_or("no monitors")?;
+        self.model = Overlay::new_monitors(views)
+            .ok_or("no monitors")?
+            .with_accept_on_select(self.model.accept_on_select());
         self.slots = slots;
         self.slices = layout.iter().map(|(_, slice)| *slice).collect();
         Ok(())
@@ -324,8 +331,8 @@ impl ApplicationHandler for App<'_> {
             } => match state {
                 ElementState::Pressed => self.model.press(),
                 ElementState::Released => {
-                    let (changed, button) = self.model.release();
-                    action = button;
+                    let (changed, closing) = self.model.release();
+                    action = closing;
                     changed
                 }
             },
