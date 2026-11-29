@@ -66,7 +66,7 @@ pub fn render_overlay_for(
     }
     let mut frame =
         PixmapMut::from_bytes(buffer, width, height).ok_or(RenderError::InvalidBuffer)?;
-    backdrop.draw(view, &mut frame)?;
+    backdrop.draw(view, monitor, overlay.monitor_count(), &mut frame)?;
     let bounds = view.bounds;
     let ts = Transform::from_row(
         view.scale_x as f32,
@@ -322,15 +322,15 @@ mod tests {
         fn pixel(frame: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
             frame[(y * width + x) * 4..][..4].try_into().unwrap()
         }
-        let mut draw = |overlay: &Overlay, left: &mut [u8], right: &mut [u8]| {
-            render_overlay_for(&mut backdrop, overlay, 0, left).unwrap();
-            render_overlay_for(&mut backdrop, overlay, 1, right).unwrap();
-        };
+        fn draw_both(b: &mut Backdrop<'_>, overlay: &Overlay, left: &mut [u8], right: &mut [u8]) {
+            render_overlay_for(b, overlay, 0, left).unwrap();
+            render_overlay_for(b, overlay, 1, right).unwrap();
+        }
         // Drag across the seam, then hide the toolbar by starting to draw.
         overlay.pointer_moved_at(0, Point { x: 50., y: 10. });
         overlay.press();
         overlay.pointer_moved_at(0, Point { x: 200., y: 60. });
-        draw(&overlay, &mut left, &mut right);
+        draw_both(&mut backdrop, &overlay, &mut left, &mut right);
         // No letterbox: both windows show capture pixels at every corner, dimmed.
         for (x, y) in [(0, 0), (99, 0), (0, 99), (99, 99)] {
             assert_eq!(pixel(&left, 100, x, y), [100, 0, 0, 255]);
@@ -356,7 +356,7 @@ mod tests {
         overlay.pointer_moved_at(0, Point { x: 60., y: 40. });
         overlay.press();
         overlay.pointer_moved_at(0, Point { x: 180., y: 40. });
-        draw(&overlay, &mut left, &mut right);
+        draw_both(&mut backdrop, &overlay, &mut left, &mut right);
         let ink = pixel(&left, 100, 80, 40);
         assert_ne!(ink, [200, 0, 0, 255]);
         assert_eq!(pixel(&left, 100, 99, 40), ink);
@@ -373,7 +373,7 @@ mod tests {
         overlay.pointer_moved_at(0, Point { x: 20., y: 20. });
         overlay.press();
         overlay.pointer_moved_at(0, Point { x: 99., y: 60. });
-        draw(&overlay, &mut left, &mut right);
+        draw_both(&mut backdrop, &overlay, &mut left, &mut right);
         assert!(
             right
                 .as_chunks::<4>()
@@ -384,13 +384,46 @@ mod tests {
         assert_eq!(pixel(&left, 100, 99, 30), BORDER);
         overlay.release();
 
+        // Mirrored monitors of different sizes each keep their resampled copy.
+        let mirrored = |window| {
+            let view = View::slice((300, 100), rect(0, 0, 300, 100), window).unwrap();
+            (view, ScaleFactor::ONE)
+        };
+        let mirrors = Overlay::new_monitors(vec![
+            mirrored((300, 100)),
+            mirrored((150, 50)),
+            mirrored((60, 20)),
+        ])
+        .unwrap();
+        let mut frames = [
+            vec![0; 300 * 100 * 4],
+            vec![0; 150 * 50 * 4],
+            vec![0; 60 * 20 * 4],
+        ];
+        for _ in 0..2 {
+            for (monitor, frame) in frames.iter_mut().enumerate() {
+                render_overlay_for(&mut backdrop, &mirrors, monitor, frame).unwrap();
+            }
+            let sizes: Vec<_> = backdrop.scaled_sizes().collect();
+            assert_eq!(sizes, [None, Some((150, 50)), Some((60, 20))]);
+        }
+        let kept = backdrop.scaled_addresses();
+        render_overlay_for(&mut backdrop, &mirrors, 1, &mut frames[1]).unwrap();
+        render_overlay_for(&mut backdrop, &mirrors, 0, &mut frames[0]).unwrap();
+        assert_eq!(backdrop.scaled_addresses(), kept);
+
         // Both quick-capture icons draw white ink on their buttons, the same each time.
         let overlay = Overlay::new_monitors(vec![
             (overlay.view_at(0), ScaleFactor::ONE),
             (overlay.view_at(1), ScaleFactor::ONE),
         ])
         .unwrap();
-        draw(&overlay, &mut left, &mut right);
+        draw_both(&mut backdrop, &overlay, &mut left, &mut right);
+        // Fewer monitors drop the copies of those that are gone.
+        assert_eq!(
+            backdrop.scaled_sizes().collect::<Vec<_>>(),
+            [None, Some((100, 50))]
+        );
         let first = left.clone();
         let mut icons = Vec::new();
         for (button, r) in overlay.toolbar_at(0).unwrap().buttons() {
@@ -411,7 +444,7 @@ mod tests {
         }
         assert_eq!(icons.len(), 2);
         assert_ne!(icons[0], icons[1]);
-        draw(&overlay, &mut left, &mut right);
+        draw_both(&mut backdrop, &overlay, &mut left, &mut right);
         assert_eq!(left, first);
     }
 }

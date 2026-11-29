@@ -272,16 +272,24 @@ impl Overlay {
         self.pointer_moved_at(0, pointer)
     }
     pub fn pointer_moved_at(&mut self, monitor: usize, pointer: Point) -> bool {
-        let Some(point) = self.monitors[monitor].view.capture_point(pointer) else {
+        let view = self.monitors[monitor].view;
+        let Some(point) = view.capture_point(pointer) else {
             return false;
+        };
+        let Some((_, start, drag)) = self.drag else {
+            // Only a drag follows the pointer past its window: a position reported for
+            // a window the pointer is not over must not take the hover from another.
+            let inside = (0.0..f64::from(view.window.0)).contains(&pointer.x)
+                && (0.0..f64::from(view.window.1)).contains(&pointer.y);
+            if !inside || self.pointer.replace((monitor, pointer)) == Some((monitor, pointer)) {
+                return false;
+            }
+            // The resting bar and the toolbar's owner follow the active monitor.
+            return std::mem::replace(&mut self.active, monitor) != monitor;
         };
         if self.pointer.replace((monitor, pointer)) == Some((monitor, pointer)) {
             return false;
         }
-        let Some((_, start, drag)) = self.drag else {
-            // The resting bar and the toolbar's owner follow the active monitor.
-            return std::mem::replace(&mut self.active, monitor) != monitor;
-        };
         self.active = monitor;
         let (width, height) = self.capture();
         let dx = point.x.saturating_sub(start.x);
@@ -521,6 +529,11 @@ impl Overlay {
     /// gesture on another monitor alone.
     pub fn reset_pointer_for(&mut self, monitor: usize) -> bool {
         self.pointer_left_at(monitor);
+        self.cancel_gesture_for(monitor)
+    }
+    /// Abandon the press and drag one monitor's window owns. The pointer stays where
+    /// it hovers, which losing keyboard focus does not change.
+    pub fn cancel_gesture_for(&mut self, monitor: usize) -> bool {
         self.pressed_button.take_if(|b| b.0 == monitor);
         let Some((_, _, drag)) = self.drag.take_if(|d| d.0 == monitor) else {
             return false;
@@ -735,7 +748,12 @@ mod tests {
         assert!(overlay.focus_monitor(1));
         assert_eq!(buttons(&overlay, 1), resting);
         assert!(overlay.pointer_moved_at(0, at(100, 100)));
+        // Focus moving to the other window keeps the hover, and a position reported
+        // for that window while the pointer is elsewhere does not take it.
+        assert!(!overlay.cancel_gesture_for(0));
         assert!(!overlay.focus_monitor(1));
+        assert!(!overlay.pointer_moved_at(1, at(-900, 100)));
+        assert_eq!(overlay.active_monitor(), 0);
         assert_eq!(buttons(&overlay, 0), resting);
         assert!(overlay.pointer_moved_at(1, at(100, 100)));
         assert_eq!(overlay.active_monitor(), 1);
@@ -784,25 +802,30 @@ mod tests {
             assert_eq!(click(&mut overlay, 1, pressed), (false, Some(Action::Copy)));
             assert_eq!(overlay.crop(), Some(expected));
 
-            // The shortcut ends a drag in progress and keeps a text draft.
-            let mut overlay = two_monitors();
-            overlay.use_fixture_fonts();
-            overlay.pointer_moved_at(1, at(100, 100));
-            overlay.press();
-            overlay.pointer_moved_at(1, at(900, 450));
-            overlay.release();
-            overlay.key(Key::Tool(Tool::Text));
-            overlay.pointer_moved_at(1, at(200, 200));
-            overlay.press();
-            overlay.release();
-            overlay.key(Key::Character('a'));
-            assert!(overlay.is_typing());
-            overlay.key(Key::Tool(Tool::Text));
-            overlay.pointer_moved_at(1, at(300, 300));
-            overlay.press();
-            assert_eq!(overlay.key(key), (false, Some(Action::Copy)));
-            assert_eq!(overlay.crop(), Some(expected));
-            assert_eq!(overlay.into_document().layers.len(), 1);
+            // The shortcut commits the text being typed, or the shape being drawn.
+            for tool in [Tool::Text, Tool::Line] {
+                let mut overlay = two_monitors();
+                overlay.use_fixture_fonts();
+                overlay.pointer_moved_at(1, at(100, 100));
+                overlay.press();
+                overlay.pointer_moved_at(1, at(900, 450));
+                overlay.release();
+                overlay.key(Key::Tool(tool));
+                overlay.pointer_moved_at(1, at(200, 200));
+                overlay.press();
+                if tool == Tool::Text {
+                    overlay.release();
+                    overlay.key(Key::Character('a'));
+                    assert!(overlay.is_typing());
+                } else {
+                    overlay.pointer_moved_at(1, at(300, 300));
+                    assert!(overlay.drag.is_some());
+                }
+                assert!(overlay.document.layers.is_empty());
+                assert_eq!(overlay.key(key), (false, Some(Action::Copy)));
+                assert_eq!(overlay.crop(), Some(expected));
+                assert_eq!(overlay.into_document().layers.len(), 1);
+            }
         }
         let mut single = canvas();
         assert_eq!(single.key(Key::CaptureMonitor), (false, Some(Action::Copy)));

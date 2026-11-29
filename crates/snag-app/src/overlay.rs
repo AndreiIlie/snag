@@ -354,10 +354,11 @@ impl ApplicationHandler for App<'_> {
                 changed
             }
             WindowEvent::Focused(true) => self.model.focus_monitor(index),
-            // Focus moving to another monitor's window leaves that window's gesture alone.
+            // Focus moving to another monitor's window leaves that window's gesture
+            // alone, and the pointer hovers where it did.
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
-                self.model.reset_pointer_for(index)
+                self.model.cancel_gesture_for(index)
             }
             WindowEvent::CloseRequested => {
                 action = Some(Action::Cancel);

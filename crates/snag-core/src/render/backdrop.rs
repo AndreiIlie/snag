@@ -2,11 +2,12 @@ use super::RenderError;
 use crate::{geometry::PixelRect, image::RgbaImage, view::View};
 use tiny_skia::{ColorU8, Pixmap, PixmapMut};
 
-/// Holds at most one resampled copy of each view's part of the frozen image.
+/// Holds at most one resampled copy of the frozen image per monitor window.
 pub struct Backdrop<'a> {
     pub(super) image: &'a RgbaImage,
     pub(super) mosaics: super::mosaic::MosaicCache,
-    scaled: Vec<(PixelRect, Pixmap)>,
+    // Indexed by monitor, each with the part of the image it was sampled from.
+    scaled: Vec<Option<(PixelRect, Pixmap)>>,
 }
 
 impl<'a> Backdrop<'a> {
@@ -21,6 +22,8 @@ impl<'a> Backdrop<'a> {
     pub(super) fn draw(
         &mut self,
         view: View,
+        monitor: usize,
+        monitors: usize,
         frame: &mut PixmapMut<'_>,
     ) -> Result<(), RenderError> {
         let b = view.bounds;
@@ -29,26 +32,20 @@ impl<'a> Backdrop<'a> {
             return Err(RenderError::InvalidBuffer);
         }
         let source = view.source;
-        let cached = self.scaled.iter().position(|(s, _)| *s == source);
+        // Mirrored monitors show one source at different sizes, so each keeps its own copy.
+        self.scaled.resize_with(monitors.max(monitor + 1), || None);
+        let cached = &mut self.scaled[monitor];
         let scaled = if size == (source.width(), source.height()) {
-            if let Some(i) = cached {
-                self.scaled.swap_remove(i);
-            }
+            *cached = None;
             None
         } else {
-            let i = match cached {
-                Some(i) => i,
-                None => {
-                    let placeholder = Pixmap::new(1, 1).ok_or(RenderError::InvalidBuffer)?;
-                    self.scaled.push((source, placeholder));
-                    self.scaled.len() - 1
-                }
-            };
-            let pixmap = &mut self.scaled[i].1;
-            if (pixmap.width(), pixmap.height()) != size {
-                *pixmap = resample(self.image, source, size)?;
+            if !cached
+                .as_ref()
+                .is_some_and(|(s, p)| *s == source && (p.width(), p.height()) == size)
+            {
+                *cached = Some((source, resample(self.image, source, size)?));
             }
-            Some(&self.scaled[i].1)
+            cached.as_ref().map(|(_, pixmap)| pixmap)
         };
 
         let width = frame.width() as usize;
@@ -73,6 +70,21 @@ impl<'a> Backdrop<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Backdrop<'_> {
+    pub(super) fn scaled_sizes(&self) -> impl Iterator<Item = Option<(u32, u32)>> {
+        self.scaled
+            .iter()
+            .map(|c| c.as_ref().map(|(_, p)| (p.width(), p.height())))
+    }
+    pub(super) fn scaled_addresses(&self) -> Vec<Option<*const u8>> {
+        self.scaled
+            .iter()
+            .map(|c| c.as_ref().map(|(_, p)| p.data().as_ptr()))
+            .collect()
     }
 }
 
