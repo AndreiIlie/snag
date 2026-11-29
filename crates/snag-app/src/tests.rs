@@ -563,11 +563,14 @@ fn launcher_reports_helper_errors_and_silent_exit() {
     let mut helper = HelperClipboard {
         program: dir.0.join("helper"),
     };
+    let long_error = "selection unavailable. ".repeat(512);
+    let report_long_error = format!("printf 'error: %s\\n' '{long_error}'");
     for (script, expected) in [
         (
             "echo 'error: selection unavailable'",
             "selection unavailable",
         ),
+        (report_long_error.as_str(), long_error.as_str()),
         ("exit 1", "before reporting ownership"),
     ] {
         fs::write(

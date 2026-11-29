@@ -13,7 +13,6 @@ use std::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_STATUS_LEN: usize = 8192;
 
 pub struct HelperClipboard {
     pub program: PathBuf,
@@ -80,8 +79,8 @@ fn exchange(
     } else {
         set_nonblocking(input.as_ref().expect("piped stdin"))?;
     }
-    let mut status = [0; MAX_STATUS_LEN];
-    let mut used = 0;
+    let mut status = Vec::new();
+    let mut buffer = [0; 4096];
     let mut send_error = None;
     loop {
         let output_fd = PollFd::new(&*output, PollFlags::IN);
@@ -98,13 +97,14 @@ fn exchange(
         let readable = !pipes[0].revents().is_empty();
         let writable = count == 2 && !pipes[1].revents().is_empty();
         if readable {
-            match output.read(&mut status[used..]) {
-                Ok(0) if used == 0 => return Ok(Startup::Closed),
+            match output.read(&mut buffer) {
+                Ok(0) if status.is_empty() => return Ok(Startup::Closed),
                 Ok(0) => return Err(invalid_status()),
                 Ok(n) => {
-                    if let Some(end) = status[used..used + n].iter().position(|&b| b == b'\n') {
-                        let line = std::str::from_utf8(&status[..used + end])
-                            .map_err(|_| invalid_status())?;
+                    let newline = buffer[..n].iter().position(|&byte| byte == b'\n');
+                    status.extend_from_slice(&buffer[..newline.unwrap_or(n)]);
+                    if newline.is_some() {
+                        let line = std::str::from_utf8(&status).map_err(|_| invalid_status())?;
                         return match line {
                             "ready" if png.is_empty() => Ok(Startup::Ready),
                             "ready" => Err(send_error.unwrap_or_else(|| {
@@ -115,10 +115,6 @@ fn exchange(
                                 .map(|error| Startup::Failed(error.into()))
                                 .ok_or_else(invalid_status),
                         };
-                    }
-                    used += n;
-                    if used == status.len() {
-                        return Err(invalid_status());
                     }
                 }
                 Err(e) if matches!(e.kind(), WouldBlock | Interrupted) => (),
