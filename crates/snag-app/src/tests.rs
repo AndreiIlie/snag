@@ -69,10 +69,10 @@ impl SaveDialog for Option<PathBuf> {
     }
 }
 
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
