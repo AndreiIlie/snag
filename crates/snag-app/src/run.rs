@@ -22,7 +22,11 @@ pub struct Choice {
 }
 
 pub trait OverlayWindow {
-    fn choose(self, shot: &Screenshot) -> Result<Choice, Box<dyn Error>>;
+    fn choose(
+        self,
+        shot: &Screenshot,
+        accept_on_select: Option<Action>,
+    ) -> Result<Choice, Box<dyn Error>>;
 }
 
 pub trait SaveDialog {
@@ -91,12 +95,24 @@ pub fn run(
             Destination::File { path, copy } => (None, Document::default(), Ok(Some(path)), copy),
             Destination::Clipboard => (None, Document::default(), Ok(None), true),
         },
-        Command::Gui { output, copy, .. } => {
+        Command::Gui {
+            output,
+            copy,
+            accept_on_select,
+            ..
+        } => {
+            let select_action = accept_on_select.then_some(if output.is_some() {
+                Action::Save
+            } else {
+                Action::Copy
+            });
             let Choice {
                 action,
                 crop,
                 annotations,
-            } = overlay.choose(&shot).map_err(RunError::Overlay)?;
+            } = overlay
+                .choose(&shot, select_action)
+                .map_err(RunError::Overlay)?;
             match action {
                 Action::Cancel => return Err(RunError::Cancelled),
                 Action::Copy => (crop, annotations, Ok(None), true),
