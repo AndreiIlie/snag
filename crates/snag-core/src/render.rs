@@ -5,14 +5,14 @@ pub(crate) mod mosaic;
 mod path;
 
 use crate::{
-    geometry::ScaleFactor,
+    geometry::{PixelRect, ScaleFactor},
     overlay::Overlay,
     selection::{Handle, Selection, handle_size},
     view::View,
 };
 pub use backdrop::Backdrop;
 use std::{error::Error, fmt};
-use tiny_skia::{Paint, PixmapMut, Rect, Transform};
+use tiny_skia::{IntRect, Paint, PixmapMut, Rect, Transform};
 
 const DIM: [u8; 4] = [0, 0, 0, 128];
 const BORDER: [u8; 4] = [60, 155, 255, 255];
@@ -134,25 +134,15 @@ fn draw_selection(
     selection: Option<Selection>,
     scale: ScaleFactor,
 ) {
+    let clip = PixelRect::new(0, 0, frame.width(), frame.height()).unwrap();
     let (width, height) = (f64::from(frame.width()), f64::from(frame.height()));
-    let mut fill = |left: f64, top: f64, right: f64, bottom: f64, [r, g, b, a]: [u8; 4]| {
-        // An empty rectangle would still be filled one pixel wide.
-        if left < right
-            && top < bottom
-            && let Some(rect) = Rect::from_ltrb(
-                left.max(0.0) as f32,
-                top.max(0.0) as f32,
-                right.min(width) as f32,
-                bottom.min(height) as f32,
-            )
-        {
-            let mut paint = Paint {
-                anti_alias: false,
-                ..Paint::default()
-            };
-            paint.set_color_rgba8(r, g, b, a);
-            frame.fill_rect(rect, &paint, Transform::identity(), None);
-        }
+    let mut fill = |left: f64, top: f64, right: f64, bottom: f64, color| {
+        fill_clipped(
+            frame,
+            clip,
+            [left as f32, top as f32, right as f32, bottom as f32],
+            color,
+        );
     };
     let Some((selection, rect)) = selection.and_then(|s| Some((s, view.window_rect(s.rect())?)))
     else {
@@ -191,6 +181,37 @@ fn draw_selection(
         let y = center.y as f64 - (side / 2.0).floor();
         fill(x, y, x + side, y + side, HANDLE);
     }
+}
+
+fn fill_clipped(
+    frame: &mut PixmapMut<'_>,
+    clip: PixelRect,
+    [left, top, right, bottom]: [f32; 4],
+    [red, green, blue, alpha]: [u8; 4],
+) {
+    let clip = IntRect::from_ltrb(
+        clip.left() as i32,
+        clip.top() as i32,
+        clip.right() as i32,
+        clip.bottom() as i32,
+    )
+    .unwrap();
+    // tiny-skia's non-antialiased fill rounds up to at least one pixel per axis.
+    let Some(rect) = Rect::from_ltrb(
+        left.max(clip.left() as f32),
+        top.max(clip.top() as f32),
+        right.min(clip.right() as f32),
+        bottom.min(clip.bottom() as f32),
+    )
+    .filter(|rect| !rect.is_empty() && rect.round().is_some_and(|pixels| clip.contains(&pixels))) else {
+        return;
+    };
+    let mut paint = Paint {
+        anti_alias: false,
+        ..Paint::default()
+    };
+    paint.set_color_rgba8(red, green, blue, alpha);
+    frame.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
 #[cfg(test)]
@@ -287,6 +308,55 @@ mod tests {
         assert_eq!(pixel(&frame, 22, 14), [128, 0, 0, 128]);
         assert_eq!(pixel(&frame, 45, 12), HANDLE);
         assert_eq!(pixel(&frame, 46, 12), BORDER);
+    }
+
+    #[test]
+    fn selection_handle_touching_the_seam_stays_on_its_monitor() {
+        let capture = (200, 100);
+        let image = RgbaImage::new(200, 100, [200, 0, 0, 255].repeat(200 * 100)).unwrap();
+        let views = [0, 100]
+            .map(|x| {
+                let slice = PixelRect::new(x, 0, x + 100, 100).unwrap();
+                (
+                    View::slice(capture, slice, (100, 100)).unwrap(),
+                    ScaleFactor::ONE,
+                )
+            })
+            .to_vec();
+        let mut overlay = Overlay::new_monitors(views).unwrap();
+        overlay.pointer_moved_at(0, Point { x: 50.0, y: 20.0 });
+        overlay.press();
+        overlay.pointer_moved_at(1, Point { x: 44.0, y: 80.0 });
+
+        let mut backdrop = Backdrop::new(&image);
+        let mut buffer = vec![0; 100 * 100 * 4];
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut buffer).unwrap();
+        assert_eq!(buffer.as_chunks::<4>().0[18 * 100 + 99], HANDLE);
+        render_overlay_for(&mut backdrop, &overlay, 1, &mut buffer).unwrap();
+        assert_eq!(buffer.as_chunks::<4>().0[18 * 100], [100, 0, 0, 255]);
+    }
+
+    #[test]
+    fn marker_and_caret_fills_skip_empty_clips_and_stay_inside_rounded_bounds() {
+        let mut buffer = [0; 10 * 10 * 4];
+        let mut frame = PixmapMut::from_bytes(&mut buffer, 10, 10).unwrap();
+        let clip = PixelRect::new(0, 2, 8, 8).unwrap();
+        for edge in [
+            [-1.0, 3.0, 0.0, 7.0],
+            [1.0, 1.0, 7.0, 2.0],
+            [1.0, 8.0, 7.0, 9.0],
+        ] {
+            annotations::fill_border(&mut frame, clip, edge);
+        }
+        assert!(frame.as_ref().data().iter().all(|&value| value == 0));
+        annotations::fill_border(&mut frame, clip, [7.75, 3.0, 8.75, 7.0]);
+        annotations::fill_border(&mut frame, clip, [1.0, 7.75, 7.0, 8.75]);
+        annotations::fill_border(&mut frame, clip, [7.25, 3.0, 8.25, 7.0]);
+        let frame = frame.as_ref();
+        let pixels = frame.data().as_chunks::<4>().0;
+        assert_eq!(pixels[3 * 10 + 7], BORDER);
+        assert_eq!(pixels[3 * 10 + 8], [0; 4]);
+        assert_eq!(pixels[8 * 10 + 3], [0; 4]);
     }
 
     #[test]
