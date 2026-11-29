@@ -1,12 +1,12 @@
-use super::{Owner, PNG_MIME, Png, Result, TRANSFER_TIMEOUT};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use super::{Claim, Owner, PNG_MIME, Png, Result, TRANSFER_TIMEOUT, poll_until, set_nonblocking};
+use rustix::event::{PollFd, PollFlags};
 use std::{
     fs::File,
     io::{self, Write},
     os::fd::OwnedFd,
     sync::mpsc,
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child,
@@ -23,13 +23,31 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, zwlr_data_control_source_v1 as wlr_source,
 };
 
-fn send_png(fd: OwnedFd, png: &[u8]) -> io::Result<()> {
-    // Receivers can supply a nonblocking pipe. This writer runs on its own thread.
-    let flags = fcntl_getfl(&fd)?;
-    if flags.contains(OFlags::NONBLOCK) {
-        fcntl_setfl(&fd, flags - OFlags::NONBLOCK)?;
+fn send_png(fd: OwnedFd, mut png: &[u8], timeout: Duration) -> io::Result<()> {
+    set_nonblocking(&fd)?;
+    let mut file = File::from(fd);
+    let mut deadline = Instant::now() + timeout;
+    while !png.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match file.write(png) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                png = &png[written..];
+                deadline = Instant::now() + timeout;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+                if !poll_until(&mut fds, deadline)? {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
-    File::from(fd).write_all(png)
+    Ok(())
 }
 
 struct Writers {
@@ -43,11 +61,11 @@ impl Writers {
         Self { active, finished }
     }
 
-    fn write(&self, fd: OwnedFd, png: Png) {
+    fn write(&self, fd: OwnedFd, png: Png, timeout: Duration) {
         let active = self.active.clone();
         // Each paste runs independently. The last writer disconnects the channel during drain.
         thread::spawn(move || {
-            let _ = send_png(fd, &png);
+            let _ = send_png(fd, &png, timeout);
             drop(active);
         });
     }
@@ -64,6 +82,7 @@ struct State {
     png: Png,
     writers: Writers,
     drain_deadline: Option<Instant>,
+    cancelled: bool,
 }
 
 impl State {
@@ -78,7 +97,7 @@ struct WaylandOwner {
     state: State,
 }
 
-pub(super) fn claim(png: Png) -> Result<Box<dyn Owner>> {
+pub(super) fn claim(png: Png) -> Result<Claim> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
@@ -101,13 +120,18 @@ pub(super) fn claim(png: Png) -> Result<Box<dyn Owner>> {
         png,
         writers: Writers::new(),
         drain_deadline: None,
+        cancelled: false,
     };
-    queue.roundtrip(&mut state)?;
+    let roundtrip = queue.roundtrip(&mut state);
+    if state.cancelled {
+        return Ok(Claim::Superseded(Box::new(WaylandOwner { queue, state })));
+    }
+    roundtrip?;
     if let Some(deadline) = state.drain_deadline {
         state.writers.drain(deadline);
         return Err("Wayland clipboard ownership lost during claim".into());
     }
-    Ok(Box::new(WaylandOwner { queue, state }))
+    Ok(Claim::Owned(Box::new(WaylandOwner { queue, state })))
 }
 
 impl Owner for WaylandOwner {
@@ -161,9 +185,12 @@ macro_rules! dispatch_data_control {
                 _: &Connection, _: &QueueHandle<Self>) {
                 match event {
                     $source::Event::Send { mime_type, fd } if mime_type == PNG_MIME => {
-                        state.writers.write(fd, state.png.clone());
+                        state.writers.write(fd, state.png.clone(), TRANSFER_TIMEOUT);
                     }
-                    $source::Event::Cancelled => state.lost(),
+                    $source::Event::Cancelled => {
+                        state.cancelled = true;
+                        state.lost();
+                    }
                     _ => (),
                 }
             }
@@ -187,10 +214,10 @@ dispatch_data_control!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+    use std::{io::Read, os::unix::net::UnixStream};
 
     // Fill the socket before starting the paste so the writer needs the reader to make progress.
-    fn pending_paste() -> (Writers, UnixStream, usize, Png) {
+    fn pending_paste(timeout: Duration) -> (Writers, UnixStream, usize, Png) {
         let (mut socket, reader) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let mut buffered = 0;
@@ -203,13 +230,13 @@ mod tests {
         }
         let png = Png::new(vec![0xab; buffered + 8192]);
         let writers = Writers::new();
-        writers.write(socket.into(), png.clone());
+        writers.write(socket.into(), png.clone(), timeout);
         (writers, reader, buffered, png)
     }
 
     #[test]
     fn waits_for_a_paste_to_finish() {
-        let (writers, mut reader, buffered, png) = pending_paste();
+        let (writers, mut reader, buffered, png) = pending_paste(TRANSFER_TIMEOUT);
         let (drained, wait) = mpsc::channel();
         let reader = thread::spawn(move || {
             assert_eq!(
@@ -229,7 +256,7 @@ mod tests {
 
     #[test]
     fn stops_waiting_for_a_stalled_reader_at_the_deadline() {
-        let (writers, reader, _, _) = pending_paste();
+        let (writers, reader, _, _) = pending_paste(TRANSFER_TIMEOUT);
         let timeout = Duration::from_millis(50);
         let (drained, wait) = mpsc::channel();
         thread::spawn(move || {
@@ -239,6 +266,18 @@ mod tests {
         });
         assert!(wait.recv_timeout(Duration::from_secs(2)).unwrap() >= timeout);
         drop(reader);
+    }
+
+    #[test]
+    fn closes_a_stalled_paste_while_the_owner_is_still_serving() {
+        let (writers, mut reader, buffered, _) = pending_paste(Duration::from_millis(50));
+        let mut fds = [PollFd::new(&reader, PollFlags::RDHUP)];
+        assert!(poll_until(&mut fds, Instant::now() + Duration::from_secs(2)).unwrap());
+        assert!(fds[0].revents().contains(PollFlags::RDHUP));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), buffered);
+        writers.drain(Instant::now() + TRANSFER_TIMEOUT);
     }
 
     #[test]

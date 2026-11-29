@@ -1,4 +1,4 @@
-use super::{Owner, Png, Result, wayland, x11};
+use super::{Claim, Png, Result, wayland, x11};
 use crate::session::{NO_DISPLAY, Session};
 use std::{
     fs::File,
@@ -62,7 +62,7 @@ pub fn run() -> Result<()> {
         Session::current(),
         |backend, png| match backend {
             Backend::Wayland => wayland::claim(png),
-            Backend::X11 => x11::claim(png),
+            Backend::X11 => x11::claim(png).map(Claim::Owned),
         },
     )
 }
@@ -71,9 +71,9 @@ fn serve(
     mut input: impl Read,
     mut status: impl Write,
     session: Session,
-    mut claim: impl FnMut(Backend, Png) -> Result<Box<dyn Owner>>,
+    mut claim: impl FnMut(Backend, Png) -> Result<Claim>,
 ) -> Result<()> {
-    let result = (|| -> Result<Box<dyn Owner>> {
+    let result = (|| -> Result<Claim> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
         if bytes.is_empty() {
@@ -83,7 +83,7 @@ fn serve(
         let mut failures = Vec::new();
         for &backend in candidates(session) {
             match claim(backend, png.clone()) {
-                Ok(owner) => return Ok(owner),
+                Ok(claim) => return Ok(claim),
                 Err(e) => failures.push(format!("{backend:?}: {e}")),
             }
         }
@@ -93,26 +93,40 @@ fn serve(
         Err(failures.join("; ").into())
     })();
     let owner = match result {
-        Ok(owner) => owner,
+        Ok(Claim::Owned(owner)) => owner,
+        Ok(Claim::Superseded(owner)) => {
+            let error = "Wayland: clipboard ownership lost during claim";
+            // The launcher can return the error while an already requested paste finishes.
+            let reported = report_error(&mut status, error);
+            drop(status);
+            let drained = owner.wait_until_lost();
+            reported?;
+            drained?;
+            return Err(error.into());
+        }
         Err(e) => {
-            writeln!(
-                status,
-                "error: {}",
-                e.to_string().replace(['\r', '\n'], " ")
-            )?;
-            status.flush()?;
+            report_error(&mut status, &e.to_string())?;
             return Err(e);
         }
     };
-    writeln!(status, "ready")?;
-    status.flush()?;
+    match status.write_all(b"ready\n").and_then(|()| status.flush()) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
+        Err(e) => return Err(e.into()),
+    }
     drop(status);
     owner.wait_until_lost()
+}
+
+fn report_error(status: &mut impl Write, error: &str) -> io::Result<()> {
+    writeln!(status, "error: {}", error.replace(['\r', '\n'], " "))?;
+    status.flush()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::Owner;
     use std::{os::unix::net::UnixStream, sync::mpsc, thread};
 
     struct FakeOwner(mpsc::Receiver<()>);
@@ -158,7 +172,7 @@ mod tests {
                         return Err("unavailable".into());
                     }
                     confirmed.recv().unwrap();
-                    Ok(Box::new(FakeOwner(lost.take().unwrap())))
+                    Ok(Claim::Owned(Box::new(FakeOwner(lost.take().unwrap()))))
                 },
             )
             .unwrap();
@@ -178,6 +192,51 @@ mod tests {
         assert!(!helper.is_finished());
         replace.send(()).unwrap();
         helper.join().unwrap();
+    }
+
+    #[test]
+    fn reports_supersession_before_draining_without_trying_x11() {
+        let (reader, status) = UnixStream::pair().unwrap();
+        let (finish, pending) = mpsc::channel();
+        let helper = thread::spawn(move || {
+            let mut pending = Some(pending);
+            serve(
+                &b"png"[..],
+                status,
+                Session::Wayland { x11: true },
+                |backend, _| {
+                    assert_eq!(backend, Backend::Wayland);
+                    Ok(Claim::Superseded(Box::new(FakeOwner(
+                        pending.take().unwrap(),
+                    ))))
+                },
+            )
+            .map_err(|error| error.to_string())
+        });
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let status = io::read_to_string(reader).unwrap();
+        assert_eq!(
+            status,
+            "error: Wayland: clipboard ownership lost during claim\n"
+        );
+        assert!(!helper.is_finished());
+        finish.send(()).unwrap();
+        assert!(helper.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn serves_the_confirmed_owner_when_the_ready_reader_has_closed() {
+        let (reader, status) = UnixStream::pair().unwrap();
+        drop(reader);
+        let (replace, lost) = mpsc::channel();
+        drop(replace);
+        let mut lost = Some(lost);
+        let result = serve(&b"png"[..], status, Session::X11, |_, _| {
+            Ok(Claim::Owned(Box::new(FakeOwner(lost.take().unwrap()))))
+        });
+        assert!(result.unwrap_err().is::<mpsc::RecvError>());
     }
 
     #[test]
