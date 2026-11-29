@@ -61,7 +61,7 @@ X11 captures directly. The interactive save dialog uses the FileChooser portal o
 | `snag full --copy` | Copy the full screen without opening the overlay. |
 | `snag full --output shot.png` | Write the full screen to a PNG. Add `--copy` to copy it too. |
 
-Drag to select the area to keep. Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer and **Ctrl+A** copies all screens, each closing the overlay at once; the toolbar has a button for both. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
+Drag to select the area to keep. Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. The toolbar has a button to copy all screens and adds a monitor button when Snag displays separate monitor windows. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
 
 ## Configuration
 

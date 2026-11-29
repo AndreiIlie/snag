@@ -34,14 +34,22 @@ struct MonitorView {
     scale: ScaleFactor,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Pointer {
+    window: usize,
+    monitor: usize,
+    position: Point,
+}
+
 /// One selection and one annotation document shared by a window per monitor.
 pub struct Overlay {
     monitors: Vec<MonitorView>,
+    monitor_capture_available: bool,
     // The monitor under the pointer, else the one last given keyboard focus.
     active: usize,
     accept_on_select: Option<Action>,
     selection: Option<Selection>,
-    pointer: Option<(usize, Point)>,
+    pointer: Option<Pointer>,
     drag: Option<(usize, PixelPoint, Drag)>,
     pressed_button: Option<(usize, Button)>,
     tool: Option<Tool>,
@@ -79,6 +87,7 @@ impl Overlay {
     fn with_monitors(monitors: Vec<MonitorView>) -> Self {
         Self {
             monitors,
+            monitor_capture_available: true,
             active: 0,
             accept_on_select: None,
             selection: None,
@@ -120,12 +129,14 @@ impl Overlay {
     }
 
     /// Replace every monitor's view with one view of the whole capture, keeping the
-    /// selection and annotations.
-    pub fn collapse(&mut self, view: View, scale: ScaleFactor) {
+    /// selection and annotations. The whole capture is a monitor target only
+    /// when the display layout establishes that it represents one monitor.
+    pub fn collapse(&mut self, view: View, scale: ScaleFactor, single_monitor: bool) {
         for monitor in 0..self.monitors.len() {
             self.reset_pointer_for(monitor);
         }
         self.monitors = vec![MonitorView { view, scale }];
+        self.monitor_capture_available = single_monitor;
         self.active = 0;
     }
 
@@ -230,10 +241,10 @@ impl Overlay {
         self.document.hit(point, self.capture_pixels(3.))
     }
     fn on_capture(&self) -> bool {
-        self.pointer.is_some_and(|(monitor, p)| {
-            let b = self.monitors[monitor].view.bounds;
-            (f64::from(b.left())..f64::from(b.right())).contains(&p.x)
-                && (f64::from(b.top())..f64::from(b.bottom())).contains(&p.y)
+        self.pointer.is_some_and(|pointer| {
+            let b = self.monitors[pointer.monitor].view.bounds;
+            (f64::from(b.left())..f64::from(b.right())).contains(&pointer.position.x)
+                && (f64::from(b.top())..f64::from(b.bottom())).contains(&pointer.position.y)
         })
     }
     fn hit(&self, point: PixelPoint) -> Hit {
@@ -243,12 +254,15 @@ impl Overlay {
     }
 
     fn button_at_pointer(&self) -> Option<(usize, Button)> {
-        let (monitor, point) = self.pointer?;
-        Some((monitor, self.toolbar_at(monitor)?.hit(point)?))
+        let pointer = self.pointer?;
+        let button = self.toolbar_at(pointer.monitor)?.hit(pointer.position)?;
+        Some((pointer.monitor, button))
     }
     fn pointer_on_capture(&self) -> Option<PixelPoint> {
-        let (monitor, point) = self.pointer?;
-        self.monitors[monitor].view.capture_point(point)
+        let pointer = self.pointer?;
+        self.monitors[pointer.monitor]
+            .view
+            .capture_point(pointer.position)
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -267,7 +281,7 @@ impl Overlay {
         }
         let Some(point) = self
             .pointer_on_capture()
-            .filter(|_| self.pointer.is_some_and(|p| p.0 == monitor))
+            .filter(|_| self.pointer.is_some_and(|p| p.monitor == monitor))
         else {
             return Cursor::Crosshair;
         };
@@ -284,25 +298,43 @@ impl Overlay {
         self.pointer_moved_at(0, pointer)
     }
     pub fn pointer_moved_at(&mut self, monitor: usize, pointer: Point) -> bool {
+        self.pointer_moved_on(monitor, monitor, pointer)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// A grab can deliver movement to one window in coordinates remapped to another.
+    pub fn pointer_moved_on(&mut self, window: usize, monitor: usize, position: Point) -> bool {
         let view = self.monitors[monitor].view;
-        let Some(point) = view.capture_point(pointer) else {
+        let Some(point) = view.capture_point(position) else {
             return false;
+        };
+        let inside = (0.0..f64::from(view.window.0)).contains(&position.x)
+            && (0.0..f64::from(view.window.1)).contains(&position.y);
+        let pointer = Pointer {
+            window,
+            monitor,
+            position,
         };
         let Some((_, start, drag)) = self.drag else {
             // Only a drag follows the pointer past its window: a position reported for
             // a window the pointer is not over must not take the hover from another.
-            let inside = (0.0..f64::from(view.window.0)).contains(&pointer.x)
-                && (0.0..f64::from(view.window.1)).contains(&pointer.y);
-            if !inside || self.pointer.replace((monitor, pointer)) == Some((monitor, pointer)) {
+            if !inside || self.pointer.replace(pointer) == Some(pointer) {
                 return false;
             }
             // The resting bar and the toolbar's owner follow the active monitor.
             return std::mem::replace(&mut self.active, monitor) != monitor;
         };
-        if self.pointer.replace((monitor, pointer)) == Some((monitor, pointer)) {
-            return false;
+        if inside {
+            if self.pointer.replace(pointer) == Some(pointer) {
+                return false;
+            }
+            self.active = monitor;
+        } else {
+            self.pointer = None;
         }
-        self.active = monitor;
         let (width, height) = self.capture();
         let dx = point.x.saturating_sub(start.x);
         let dy = point.y.saturating_sub(start.y);
@@ -341,7 +373,7 @@ impl Overlay {
     }
 
     pub fn press(&mut self) -> bool {
-        let (Some((monitor, _)), Some(point)) = (self.pointer, self.pointer_on_capture()) else {
+        let (Some(pointer), Some(point)) = (self.pointer, self.pointer_on_capture()) else {
             return false;
         };
         self.pressed_button = self.button_at_pointer();
@@ -388,7 +420,7 @@ impl Overlay {
         if !matches!(drag, Drag::Annotation { .. }) {
             self.selected = None;
         }
-        self.drag = Some((monitor, point, drag));
+        self.drag = Some((pointer.window, point, drag));
         // Starting a drag hides the resting bar.
         true
     }
@@ -480,6 +512,9 @@ impl Overlay {
         (true, None)
     }
     pub fn key(&mut self, key: Key) -> (bool, Option<Action>) {
+        if key == Key::CaptureMonitor && !self.monitor_capture_available {
+            return (false, None);
+        }
         if let Some(changed) = self.typing_key(key) {
             return (changed, None);
         }
@@ -535,7 +570,7 @@ impl Overlay {
         self.pointer_left_at(0);
     }
     pub fn pointer_left_at(&mut self, monitor: usize) {
-        self.pointer.take_if(|p| p.0 == monitor);
+        self.pointer.take_if(|p| p.window == monitor);
     }
 
     pub fn reset_pointer(&mut self) -> bool {
@@ -544,13 +579,18 @@ impl Overlay {
     /// Forget the pointer, press and drag that one monitor's window owns, leaving a
     /// gesture on another monitor alone.
     pub fn reset_pointer_for(&mut self, monitor: usize) -> bool {
-        self.pointer_left_at(monitor);
+        self.pointer
+            .take_if(|p| p.window == monitor || p.monitor == monitor);
         self.cancel_gesture_for(monitor)
     }
-    /// Abandon the press and drag one monitor's window owns. The pointer stays where
-    /// it hovers, which losing keyboard focus does not change.
-    pub fn cancel_gesture_for(&mut self, monitor: usize) -> bool {
+    /// Keyboard focus can change while a mouse grab still owns the drag.
+    pub fn lose_focus(&mut self, monitor: usize) {
         self.pressed_button.take_if(|b| b.0 == monitor);
+    }
+
+    /// Abandon the press and drag one monitor's window owns.
+    pub fn cancel_gesture_for(&mut self, monitor: usize) -> bool {
+        self.lose_focus(monitor);
         let Some((_, _, drag)) = self.drag.take_if(|d| d.0 == monitor) else {
             return false;
         };
@@ -618,7 +658,8 @@ mod tests {
         overlay.pointer_moved_at(0, at(500, 100));
         overlay.press();
         overlay.pointer_moved_at(1, at(500, 300));
-        assert!(!overlay.cancel_gesture_for(1));
+        overlay.lose_focus(0);
+        overlay.focus_monitor(1);
         assert_eq!(overlay.release(), (false, Some(Action::Copy)));
         assert_eq!(overlay.crop(), Some(rect(500, 100, 2000, 600)));
         assert!(overlay.toolbar_at(1).is_none());
@@ -891,6 +932,33 @@ mod tests {
     }
 
     #[test]
+    fn overview_without_monitor_bounds_ignores_ctrl_m() {
+        let mut overlay = two_monitors();
+        overlay.collapse(
+            View::fit((3000, 1000), (1500, 500)).unwrap(),
+            ScaleFactor::ONE,
+            false,
+        );
+        assert_eq!(overlay.key(Key::CaptureMonitor), (false, None));
+        assert_eq!(overlay.crop(), None);
+
+        drag(&mut overlay, at(100, 100), at(400, 300));
+        overlay.use_fixture_fonts();
+        overlay.key(Key::Tool(Tool::Text));
+        overlay.pointer_moved(at(200, 200));
+        overlay.press();
+        overlay.release();
+        overlay.key(Key::Character('a'));
+        assert_eq!(overlay.key(Key::CaptureMonitor), (false, None));
+        assert_eq!(overlay.crop(), Some(rect(200, 200, 800, 600)));
+        assert!(overlay.is_typing());
+
+        assert_eq!(overlay.key(Key::CaptureAll), (false, Some(Action::Copy)));
+        assert_eq!(overlay.crop(), Some(rect(0, 0, 3000, 1000)));
+        assert_eq!(overlay.into_document().layers.len(), 1);
+    }
+
+    #[test]
     fn a_drag_crosses_monitors_and_the_toolbar_has_one_owner() {
         let mut overlay = two_monitors();
         overlay.pointer_moved_at(0, at(500, 100));
@@ -927,6 +995,7 @@ mod tests {
         overlay.collapse(
             View::fit((3000, 1000), (3000, 1000)).unwrap(),
             ScaleFactor::ONE,
+            false,
         );
         assert_eq!(overlay.monitor_count(), 1);
         assert_eq!(overlay.crop(), Some(rect(1200, 200, 1800, 600)));
