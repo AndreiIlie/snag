@@ -40,7 +40,18 @@ pub fn render_overlay(
     overlay: &Overlay,
     buffer: &mut [u8],
 ) -> Result<(), RenderError> {
-    let view = overlay.view();
+    render_overlay_for(backdrop, overlay, 0, buffer)
+}
+
+/// Write the frame of one monitor's window.
+pub fn render_overlay_for(
+    backdrop: &mut Backdrop<'_>,
+    overlay: &Overlay,
+    monitor: usize,
+    buffer: &mut [u8],
+) -> Result<(), RenderError> {
+    let view = overlay.view_at(monitor);
+    let scale = overlay.scale_at(monitor);
     let (width, height) = view.window;
     if buffer.len() as u64 / 4 != u64::from(width) * u64::from(height)
         || !buffer.len().is_multiple_of(4)
@@ -58,12 +69,12 @@ pub fn render_overlay(
     backdrop.draw(view, &mut frame)?;
     let bounds = view.bounds;
     let ts = Transform::from_row(
-        view.scale as f32,
+        view.scale_x as f32,
         0.,
         0.,
-        view.scale as f32,
-        bounds.left() as f32,
-        bounds.top() as f32,
+        view.scale_y as f32,
+        (f64::from(bounds.left()) - f64::from(view.source.left()) * view.scale_x) as f32,
+        (f64::from(bounds.top()) - f64::from(view.source.top()) * view.scale_y) as f32,
     );
     backdrop.mosaics.update(backdrop.image, overlay.layers())?;
     annotations::draw_layers(&mut frame, ts, overlay.layers(), |i, _| {
@@ -85,8 +96,8 @@ pub fn render_overlay(
             }
         }
     }
-    draw_selection(&mut frame, view, overlay.selection(), overlay.scale());
-    let border_width = overlay.scale().get().round().max(1.) as f32;
+    draw_selection(&mut frame, view, overlay.selection(), scale);
+    let border_width = scale.get().round().max(1.) as f32;
     if let Some([x, top, bottom]) = overlay.text_caret() {
         let x = (x * ts.sx + ts.tx).round();
         annotations::fill_border(
@@ -103,7 +114,7 @@ pub fn render_overlay(
     if let Some(shape) = overlay.selected() {
         annotations::marker(&mut frame, shape, ts, bounds, border_width);
     }
-    if let Some(bar) = overlay.toolbar() {
+    if let Some(bar) = overlay.toolbar_at(monitor) {
         buttons::draw(&mut frame, bar, overlay);
     }
     Ok(())
@@ -125,12 +136,16 @@ fn draw_selection(
 ) {
     let (width, height) = (f64::from(frame.width()), f64::from(frame.height()));
     let mut fill = |left: f64, top: f64, right: f64, bottom: f64, [r, g, b, a]: [u8; 4]| {
-        if let Some(rect) = Rect::from_ltrb(
-            left.max(0.0) as f32,
-            top.max(0.0) as f32,
-            right.min(width) as f32,
-            bottom.min(height) as f32,
-        ) {
+        // An empty rectangle would still be filled one pixel wide.
+        if left < right
+            && top < bottom
+            && let Some(rect) = Rect::from_ltrb(
+                left.max(0.0) as f32,
+                top.max(0.0) as f32,
+                right.min(width) as f32,
+                bottom.min(height) as f32,
+            )
+        {
             let mut paint = Paint {
                 anti_alias: false,
                 ..Paint::default()
@@ -139,11 +154,11 @@ fn draw_selection(
             frame.fill_rect(rect, &paint, Transform::identity(), None);
         }
     };
-    let Some(selection) = selection else {
+    let Some((selection, rect)) = selection.and_then(|s| Some((s, view.window_rect(s.rect())?)))
+    else {
         fill(0.0, 0.0, width, height, DIM);
         return;
     };
-    let rect = view.window_rect(selection.rect());
     let left = f64::from(rect.left());
     let top = f64::from(rect.top());
     let right = f64::from(rect.right());
@@ -154,10 +169,20 @@ fn draw_selection(
     fill(right, top, width, bottom, DIM);
 
     let stroke = scale.get().round().max(1.0);
-    fill(left, top, right, (top + stroke).min(bottom), BORDER);
-    fill(left, (bottom - stroke).max(top), right, bottom, BORDER);
-    fill(left, top, (left + stroke).min(right), bottom, BORDER);
-    fill((right - stroke).max(left), top, right, bottom, BORDER);
+    // An edge that lies on another monitor leaves no border at the seam.
+    let (region, shown) = (selection.rect(), view.source);
+    if region.top() >= shown.top() {
+        fill(left, top, right, (top + stroke).min(bottom), BORDER);
+    }
+    if region.bottom() <= shown.bottom() {
+        fill(left, (bottom - stroke).max(top), right, bottom, BORDER);
+    }
+    if region.left() >= shown.left() {
+        fill(left, top, (left + stroke).min(right), bottom, BORDER);
+    }
+    if region.right() <= shown.right() {
+        fill((right - stroke).max(left), top, right, bottom, BORDER);
+    }
 
     let side = handle_size(scale).min(2.0 * width.max(height) + 2.0);
     for handle in Handle::ALL {
@@ -232,13 +257,16 @@ mod tests {
             &frame[start..start + 4]
         }
         render_overlay(&mut backdrop, &overlay, &mut frame).unwrap();
-        assert!(
-            frame
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| *p == [64, 0, 0, 192])
-        );
+        // Everything outside the resting bar's buttons is dimmed.
+        let bar: Vec<_> = overlay.toolbar().unwrap().buttons().collect();
+        assert_eq!(bar.len(), 2);
+        for (i, p) in frame.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % 80, i as u32 / 80);
+            let on_button = bar.iter().any(|(_, r)| {
+                (r.left()..r.right()).contains(&x) && (r.top()..r.bottom()).contains(&y)
+            });
+            assert!(on_button || *p == [64, 0, 0, 192], "({x}, {y})");
+        }
         overlay.pointer_moved(Point { x: 12.0, y: 12.0 });
         overlay.press();
         overlay.pointer_moved(Point { x: 68.0, y: 68.0 });
@@ -259,5 +287,131 @@ mod tests {
         assert_eq!(pixel(&frame, 22, 14), [128, 0, 0, 128]);
         assert_eq!(pixel(&frame, 45, 12), HANDLE);
         assert_eq!(pixel(&frame, 46, 12), BORDER);
+    }
+
+    #[test]
+    fn monitor_slices_fill_their_windows_and_share_one_region_without_seam_borders() {
+        use crate::{annotation::Tool, geometry::PixelRect, overlay::Key, toolbar::Button};
+        // The left monitor's pixels are red, the right one's blue with a green last column.
+        let mut pixels = Vec::new();
+        for _ in 0..100 {
+            for x in 0..300 {
+                pixels.extend_from_slice(match x {
+                    0..100 => &[200, 0, 0, 255],
+                    299 => &[0, 200, 0, 255],
+                    _ => &[0, 0, 200, 255],
+                });
+            }
+        }
+        let image = RgbaImage::new(300, 100, pixels).unwrap();
+        let rect = |l, t, r, b| PixelRect::new(l, t, r, b).unwrap();
+        let views = vec![
+            (
+                View::slice((300, 100), rect(0, 0, 100, 100), (100, 100)).unwrap(),
+                ScaleFactor::ONE,
+            ),
+            (
+                View::slice((300, 100), rect(100, 0, 300, 100), (100, 50)).unwrap(),
+                ScaleFactor::ONE,
+            ),
+        ];
+        let mut overlay = Overlay::new_monitors(views).unwrap();
+        let mut backdrop = Backdrop::new(&image);
+        let mut left = vec![0; 100 * 100 * 4];
+        let mut right = vec![0; 100 * 50 * 4];
+        fn pixel(frame: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+            frame[(y * width + x) * 4..][..4].try_into().unwrap()
+        }
+        let mut draw = |overlay: &Overlay, left: &mut [u8], right: &mut [u8]| {
+            render_overlay_for(&mut backdrop, overlay, 0, left).unwrap();
+            render_overlay_for(&mut backdrop, overlay, 1, right).unwrap();
+        };
+        // Drag across the seam, then hide the toolbar by starting to draw.
+        overlay.pointer_moved_at(0, Point { x: 50., y: 10. });
+        overlay.press();
+        overlay.pointer_moved_at(0, Point { x: 200., y: 60. });
+        draw(&overlay, &mut left, &mut right);
+        // No letterbox: both windows show capture pixels at every corner, dimmed.
+        for (x, y) in [(0, 0), (99, 0), (0, 99), (99, 99)] {
+            assert_eq!(pixel(&left, 100, x, y), [100, 0, 0, 255]);
+        }
+        assert_eq!(pixel(&right, 100, 0, 49), [0, 0, 100, 255]);
+        // The halved slice averages the green column with its blue neighbour.
+        assert_eq!(pixel(&right, 100, 99, 49), [0, 50, 50, 255]);
+        // The region reads 1:1 on the left and halved on the right.
+        assert_eq!(pixel(&left, 100, 70, 30), [200, 0, 0, 255]);
+        assert_eq!(pixel(&right, 100, 20, 15), [0, 0, 200, 255]);
+        assert_eq!(pixel(&right, 100, 60, 15), [0, 0, 100, 255]);
+        // Its border follows the outer edges only: none where it crosses the seam.
+        assert_eq!(pixel(&left, 100, 50, 30), BORDER);
+        assert_eq!(pixel(&left, 100, 70, 10), BORDER);
+        assert_eq!(pixel(&left, 100, 99, 30), [200, 0, 0, 255]);
+        assert_eq!(pixel(&right, 100, 0, 15), [0, 0, 200, 255]);
+        assert_eq!(pixel(&right, 100, 49, 8), BORDER);
+        assert_eq!(pixel(&right, 100, 20, 29), BORDER);
+        overlay.release();
+
+        // One line drawn across the seam lands at its capture position on both.
+        overlay.key(Key::Tool(Tool::Line));
+        overlay.pointer_moved_at(0, Point { x: 60., y: 40. });
+        overlay.press();
+        overlay.pointer_moved_at(0, Point { x: 180., y: 40. });
+        draw(&overlay, &mut left, &mut right);
+        let ink = pixel(&left, 100, 80, 40);
+        assert_ne!(ink, [200, 0, 0, 255]);
+        assert_eq!(pixel(&left, 100, 99, 40), ink);
+        assert_eq!(pixel(&right, 100, 20, 20), ink);
+        assert_eq!(pixel(&right, 100, 45, 20), [0, 0, 200, 255]);
+        overlay.release();
+
+        // A region on the left alone leaves the right monitor wholly dimmed.
+        let mut overlay = Overlay::new_monitors(vec![
+            (overlay.view_at(0), ScaleFactor::ONE),
+            (overlay.view_at(1), ScaleFactor::ONE),
+        ])
+        .unwrap();
+        overlay.pointer_moved_at(0, Point { x: 20., y: 20. });
+        overlay.press();
+        overlay.pointer_moved_at(0, Point { x: 99., y: 60. });
+        draw(&overlay, &mut left, &mut right);
+        assert!(
+            right
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| [[0, 0, 100, 255], [0, 50, 50, 255]].contains(p))
+        );
+        assert_eq!(pixel(&left, 100, 99, 30), BORDER);
+        overlay.release();
+
+        // Both quick-capture icons draw white ink on their buttons, the same each time.
+        let overlay = Overlay::new_monitors(vec![
+            (overlay.view_at(0), ScaleFactor::ONE),
+            (overlay.view_at(1), ScaleFactor::ONE),
+        ])
+        .unwrap();
+        draw(&overlay, &mut left, &mut right);
+        let first = left.clone();
+        let mut icons = Vec::new();
+        for (button, r) in overlay.toolbar_at(0).unwrap().buttons() {
+            if matches!(button, Button::CaptureMonitor | Button::CaptureAll) {
+                let rows = (r.top()..r.bottom()).flat_map(|y| {
+                    let row = &left[(y * 100 + r.left()) as usize * 4..];
+                    row[..r.width() as usize * 4].to_vec()
+                });
+                let icon: Vec<u8> = rows.collect();
+                assert!(
+                    icon.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|p| p[0] > 200 && p[2] > 200)
+                );
+                icons.push(icon);
+            }
+        }
+        assert_eq!(icons.len(), 2);
+        assert_ne!(icons[0], icons[1]);
+        draw(&overlay, &mut left, &mut right);
+        assert_eq!(left, first);
     }
 }

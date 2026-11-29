@@ -28,13 +28,21 @@ enum Drag {
     Resize(Selection, Handle),
 }
 
-pub struct Overlay {
+#[derive(Clone, Copy)]
+struct MonitorView {
     view: View,
     scale: ScaleFactor,
+}
+
+/// One selection and one annotation document shared by a window per monitor.
+pub struct Overlay {
+    monitors: Vec<MonitorView>,
+    // The monitor under the pointer, else the one last given keyboard focus.
+    active: usize,
     selection: Option<Selection>,
-    pointer: Option<Point>,
-    drag: Option<(PixelPoint, Drag)>,
-    pressed_button: Option<Button>,
+    pointer: Option<(usize, Point)>,
+    drag: Option<(usize, PixelPoint, Drag)>,
+    pressed_button: Option<(usize, Button)>,
     tool: Option<Tool>,
     style: Style,
     document: Document,
@@ -48,9 +56,29 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn new(view: View, scale: ScaleFactor) -> Self {
+        Self::with_monitors(vec![MonitorView { view, scale }])
+    }
+
+    /// One view per monitor, each a slice of the same capture.
+    pub fn new_monitors(monitors: Vec<(View, ScaleFactor)>) -> Option<Self> {
+        let capture = monitors.first()?.0.capture;
+        monitors
+            .iter()
+            .all(|(view, _)| view.capture == capture)
+            .then(|| {
+                Self::with_monitors(
+                    monitors
+                        .into_iter()
+                        .map(|(view, scale)| MonitorView { view, scale })
+                        .collect(),
+                )
+            })
+    }
+
+    fn with_monitors(monitors: Vec<MonitorView>) -> Self {
         Self {
-            view,
-            scale,
+            monitors,
+            active: 0,
             selection: None,
             pointer: None,
             drag: None,
@@ -67,20 +95,55 @@ impl Overlay {
     }
 
     pub fn set_view(&mut self, view: View, scale: ScaleFactor) -> bool {
-        if self.view == view && self.scale == scale {
+        self.set_view_at(0, view, scale)
+    }
+    pub fn set_view_at(&mut self, monitor: usize, view: View, scale: ScaleFactor) -> bool {
+        let current = &mut self.monitors[monitor];
+        if current.view == view && current.scale == scale {
             return false;
         }
-        self.view = view;
-        self.scale = scale;
-        self.reset_pointer();
+        *current = MonitorView { view, scale };
+        self.reset_pointer_for(monitor);
         true
     }
 
+    /// Replace every monitor's view with one view of the whole capture, keeping the
+    /// selection and annotations.
+    pub fn collapse(&mut self, view: View, scale: ScaleFactor) {
+        for monitor in 0..self.monitors.len() {
+            self.reset_pointer_for(monitor);
+        }
+        self.monitors = vec![MonitorView { view, scale }];
+        self.active = 0;
+    }
+
+    pub fn monitor_count(&self) -> usize {
+        self.monitors.len()
+    }
+    pub fn active_monitor(&self) -> usize {
+        self.active
+    }
+    /// Keyboard focus picks the monitor only while the pointer is on none.
+    pub fn focus_monitor(&mut self, monitor: usize) -> bool {
+        self.pointer.is_none() && std::mem::replace(&mut self.active, monitor) != monitor
+    }
     pub fn view(&self) -> View {
-        self.view
+        self.view_at(0)
+    }
+    pub fn view_at(&self, monitor: usize) -> View {
+        self.monitors[monitor].view
     }
     pub fn scale(&self) -> ScaleFactor {
-        self.scale
+        self.scale_at(0)
+    }
+    pub fn scale_at(&self, monitor: usize) -> ScaleFactor {
+        self.monitors[monitor].scale
+    }
+    fn current(&self) -> MonitorView {
+        self.monitors[self.active]
+    }
+    fn capture(&self) -> (u32, u32) {
+        self.monitors[0].view.capture
     }
     pub fn selection(&self) -> Option<Selection> {
         self.selection
@@ -90,14 +153,37 @@ impl Overlay {
     }
 
     pub fn toolbar(&self) -> Option<Toolbar> {
+        self.toolbar_at(0)
+    }
+    /// The toolbar is drawn on one monitor: the active one when it shows part of the
+    /// region, else the one showing the region's bottom-right corner.
+    pub fn toolbar_at(&self, monitor: usize) -> Option<Toolbar> {
         if self.drag.is_some() {
             return None;
         }
-        Toolbar::place(
-            self.view.window_rect(self.crop()?),
-            self.view.window,
-            self.scale,
-        )
+        let MonitorView { view, scale } = self.monitors[monitor];
+        let multi_monitor = self.monitors.len() > 1;
+        let Some(region) = self.crop() else {
+            return (monitor == self.active)
+                .then(|| Toolbar::place_resting(view.window, scale, multi_monitor))?;
+        };
+        let shows = |m: &MonitorView, rect: PixelRect| m.view.source.intersection(rect).is_some();
+        let corner = PixelRect::new(
+            region.right() - 1,
+            region.bottom() - 1,
+            region.right(),
+            region.bottom(),
+        )?;
+        let owner = if shows(&self.current(), region) {
+            self.active
+        } else {
+            self.monitors
+                .iter()
+                .position(|m| shows(m, corner))
+                .or_else(|| self.monitors.iter().position(|m| shows(m, region)))?
+        };
+        (monitor == owner)
+            .then(|| Toolbar::place(view.window_rect(region)?, view.window, scale, multi_monitor))?
     }
 
     pub fn into_document(self) -> Document {
@@ -122,7 +208,8 @@ impl Overlay {
         }
     }
     fn capture_pixels(&self, logical: f64) -> f64 {
-        logical * self.scale.get() / self.view.scale
+        let MonitorView { view, scale } = self.current();
+        logical * scale.get() / view.scale_x
     }
     fn annotation_at(&self, point: PixelPoint) -> Option<usize> {
         if !self.on_capture() {
@@ -131,24 +218,32 @@ impl Overlay {
         self.document.hit(point, self.capture_pixels(3.))
     }
     fn on_capture(&self) -> bool {
-        let b = self.view.bounds;
-        self.pointer.is_some_and(|p| {
+        self.pointer.is_some_and(|(monitor, p)| {
+            let b = self.monitors[monitor].view.bounds;
             (f64::from(b.left())..f64::from(b.right())).contains(&p.x)
                 && (f64::from(b.top())..f64::from(b.bottom())).contains(&p.y)
         })
     }
     fn hit(&self, point: PixelPoint) -> Hit {
-        let scale = ScaleFactor::new(self.capture_pixels(1.)).unwrap_or(self.scale);
+        let scale = ScaleFactor::new(self.capture_pixels(1.)).unwrap_or(self.current().scale);
         self.selection
             .map_or(Hit::Outside, |s| s.hit_test(point, scale))
     }
 
-    fn button_at_pointer(&self) -> Option<Button> {
-        self.toolbar()?.hit(self.pointer?)
+    fn button_at_pointer(&self) -> Option<(usize, Button)> {
+        let (monitor, point) = self.pointer?;
+        Some((monitor, self.toolbar_at(monitor)?.hit(point)?))
+    }
+    fn pointer_on_capture(&self) -> Option<PixelPoint> {
+        let (monitor, point) = self.pointer?;
+        self.monitors[monitor].view.capture_point(point)
     }
 
     pub fn cursor(&self) -> Cursor {
-        if let Some((_, drag)) = self.drag {
+        self.cursor_at(0)
+    }
+    pub fn cursor_at(&self, monitor: usize) -> Cursor {
+        if let Some((_, _, drag)) = self.drag {
             return match drag {
                 Drag::New(_) | Drag::Draw => Cursor::Crosshair,
                 Drag::Move(_) | Drag::Annotation { .. } => Cursor::Move,
@@ -158,7 +253,10 @@ impl Overlay {
         if self.button_at_pointer().is_some() {
             return Cursor::Arrow;
         }
-        let Some(point) = self.pointer.and_then(|p| self.view.capture_point(p)) else {
+        let Some(point) = self
+            .pointer_on_capture()
+            .filter(|_| self.pointer.is_some_and(|p| p.0 == monitor))
+        else {
             return Cursor::Crosshair;
         };
         match self.hit(point) {
@@ -171,16 +269,21 @@ impl Overlay {
     }
 
     pub fn pointer_moved(&mut self, pointer: Point) -> bool {
-        let Some(point) = self.view.capture_point(pointer) else {
+        self.pointer_moved_at(0, pointer)
+    }
+    pub fn pointer_moved_at(&mut self, monitor: usize, pointer: Point) -> bool {
+        let Some(point) = self.monitors[monitor].view.capture_point(pointer) else {
             return false;
         };
-        if self.pointer.replace(pointer) == Some(pointer) {
+        if self.pointer.replace((monitor, pointer)) == Some((monitor, pointer)) {
             return false;
         }
-        let Some((start, drag)) = self.drag else {
-            return false;
+        let Some((_, start, drag)) = self.drag else {
+            // The resting bar and the toolbar's owner follow the active monitor.
+            return std::mem::replace(&mut self.active, monitor) != monitor;
         };
-        let (width, height) = self.view.capture;
+        self.active = monitor;
+        let (width, height) = self.capture();
         let dx = point.x.saturating_sub(start.x);
         let dy = point.y.saturating_sub(start.y);
         let next = match drag {
@@ -218,14 +321,14 @@ impl Overlay {
     }
 
     pub fn press(&mut self) -> bool {
-        let Some(point) = self.pointer.and_then(|p| self.view.capture_point(p)) else {
+        let (Some((monitor, _)), Some(point)) = (self.pointer, self.pointer_on_capture()) else {
             return false;
         };
         self.pressed_button = self.button_at_pointer();
         let finished = self.is_typing()
             && !matches!(
                 self.pressed_button,
-                Some(Button::Width(_) | Button::Colour(_))
+                Some((_, Button::Width(_) | Button::Colour(_)))
             );
         if finished {
             self.commit_draft();
@@ -265,8 +368,9 @@ impl Overlay {
         if !matches!(drag, Drag::Annotation { .. }) {
             self.selected = None;
         }
-        self.drag = Some((point, drag));
-        self.selection.is_some()
+        self.drag = Some((monitor, point, drag));
+        // Starting a drag hides the resting bar.
+        true
     }
 
     fn commit_draft(&mut self) {
@@ -278,7 +382,7 @@ impl Overlay {
 
     pub fn release(&mut self) -> (bool, Option<Action>) {
         let redraw = self.drag.is_some() && self.selection.is_some();
-        match self.drag.take().map(|(_, d)| d) {
+        match self.drag.take().map(|(_, _, d)| d) {
             Some(Drag::Draw) => self.commit_draft(),
             Some(Drag::Annotation { index, origin }) => {
                 let to = self.document.layers[index].offset;
@@ -295,18 +399,29 @@ impl Overlay {
             }
             _ => {}
         }
-        if let Some(button) = self
+        if let Some((_, button)) = self
             .pressed_button
             .take()
             .filter(|b| Some(*b) == self.button_at_pointer())
         {
             return self.activate(button);
         }
-        (redraw, None)
+        // The resting bar returns when a drag ends without a region.
+        (redraw || self.selection.is_none(), None)
     }
     fn activate(&mut self, button: Button) -> (bool, Option<Action>) {
         match button {
             Button::Close(action) => return (false, Some(action)),
+            Button::CaptureMonitor | Button::CaptureAll => {
+                let (width, height) = self.capture();
+                let rect = if button == Button::CaptureMonitor {
+                    Some(self.current().view.source)
+                } else {
+                    PixelRect::new(0, 0, width, height)
+                };
+                self.selection = rect.and_then(|r| Selection::from_rect(r, width, height));
+                return (false, Some(Action::Copy));
+            }
             Button::Tool(tool) => {
                 if self.selection.is_none() {
                     return (false, None);
@@ -359,6 +474,16 @@ impl Overlay {
                     }),
                 )
             }
+            Key::CaptureMonitor | Key::CaptureAll => {
+                if self.drag.is_some() {
+                    self.release();
+                }
+                self.activate(if key == Key::CaptureMonitor {
+                    Button::CaptureMonitor
+                } else {
+                    Button::CaptureAll
+                })
+            }
             _ if self.drag.is_some() => (false, None),
             Key::Tool(tool) => self.activate(Button::Tool(tool)),
             Key::Undo => self.activate(Button::Undo),
@@ -383,19 +508,30 @@ impl Overlay {
     }
 
     pub fn pointer_left(&mut self) {
-        self.pointer = None;
+        self.pointer_left_at(0);
+    }
+    pub fn pointer_left_at(&mut self, monitor: usize) {
+        self.pointer.take_if(|p| p.0 == monitor);
     }
 
     pub fn reset_pointer(&mut self) -> bool {
-        self.pointer_left();
-        self.pressed_button = None;
+        self.reset_pointer_for(0)
+    }
+    /// Forget the pointer, press and drag that one monitor's window owns, leaving a
+    /// gesture on another monitor alone.
+    pub fn reset_pointer_for(&mut self, monitor: usize) -> bool {
+        self.pointer_left_at(monitor);
+        self.pressed_button.take_if(|b| b.0 == monitor);
+        let Some((_, _, drag)) = self.drag.take_if(|d| d.0 == monitor) else {
+            return false;
+        };
         if !self.is_typing() {
             self.draft = None;
         }
-        if let Some((_, Drag::Annotation { index, origin })) = self.drag {
+        if let Drag::Annotation { index, origin } = drag {
             self.document.layers[index].offset = origin;
         }
-        self.drag.take().is_some() && self.selection.is_some()
+        true
     }
 }
 
@@ -406,6 +542,8 @@ pub enum Key {
     Escape,
     Copy,
     Save,
+    CaptureMonitor,
+    CaptureAll,
     Tool(Tool),
     Undo,
     Redo,
@@ -446,7 +584,6 @@ mod tests {
     fn drawing_moving_and_resizing_reach_the_last_pixel() {
         let mut overlay = canvas();
         assert_eq!(overlay.crop(), None);
-        assert!(overlay.toolbar().is_none());
         assert!(!overlay.pointer_moved(at(10, 20)));
         assert_eq!(overlay.cursor(), Cursor::Crosshair);
         drag(&mut overlay, at(10, 20), at(1919, 1079));
@@ -545,6 +682,182 @@ mod tests {
         assert_eq!(
             [Key::Enter, Key::Copy, Key::Save, Key::Escape].map(|k| overlay.key(k).1.unwrap()),
             [Action::Copy, Action::Copy, Action::Save, Action::Cancel]
+        );
+    }
+
+    fn rect(l: u32, t: u32, r: u32, b: u32) -> PixelRect {
+        PixelRect::new(l, t, r, b).unwrap()
+    }
+    /// A 1:1 monitor beside a wider one shown at half size, in one 3000x1000 capture.
+    fn two_monitors() -> Overlay {
+        let view = |source, window| {
+            (
+                View::slice((3000, 1000), source, window).unwrap(),
+                ScaleFactor::ONE,
+            )
+        };
+        Overlay::new_monitors(vec![
+            view(rect(0, 0, 1000, 1000), (1000, 1000)),
+            view(rect(1000, 0, 3000, 1000), (1000, 500)),
+        ])
+        .unwrap()
+    }
+    fn buttons(overlay: &Overlay, monitor: usize) -> Vec<Button> {
+        overlay
+            .toolbar_at(monitor)
+            .map(|bar| bar.buttons().map(|(button, _)| button).collect())
+            .unwrap_or_default()
+    }
+    fn click(overlay: &mut Overlay, monitor: usize, button: Button) -> (bool, Option<Action>) {
+        let (_, r) = overlay
+            .toolbar_at(monitor)
+            .unwrap()
+            .buttons()
+            .find(|(b, _)| *b == button)
+            .unwrap();
+        overlay.pointer_moved_at(monitor, at(r.left() as i32, r.top() as i32));
+        overlay.press();
+        overlay.release()
+    }
+
+    #[test]
+    fn resting_bar_follows_the_active_monitor_and_hides_while_dragging() {
+        let resting = [
+            Button::CaptureMonitor,
+            Button::CaptureAll,
+            Button::Close(Action::Cancel),
+        ];
+        let mut overlay = two_monitors();
+        assert_eq!((overlay.monitor_count(), overlay.active_monitor()), (2, 0));
+        assert_eq!(buttons(&overlay, 0), resting);
+        assert!(buttons(&overlay, 1).is_empty());
+        // Keyboard focus picks the monitor until the pointer is on one.
+        assert!(overlay.focus_monitor(1));
+        assert_eq!(buttons(&overlay, 1), resting);
+        assert!(overlay.pointer_moved_at(0, at(100, 100)));
+        assert!(!overlay.focus_monitor(1));
+        assert_eq!(buttons(&overlay, 0), resting);
+        assert!(overlay.pointer_moved_at(1, at(100, 100)));
+        assert_eq!(overlay.active_monitor(), 1);
+        assert!(buttons(&overlay, 0).is_empty());
+        assert_eq!(buttons(&overlay, 1), resting);
+        assert!(overlay.press());
+        assert!(buttons(&overlay, 1).is_empty());
+        assert_eq!(overlay.release(), (true, None));
+        assert_eq!(buttons(&overlay, 1), resting);
+        assert_eq!(click(&mut overlay, 1, resting[2]).1, Some(Action::Cancel));
+
+        let single = canvas();
+        assert_eq!(buttons(&single, 0), resting[1..]);
+        let bar = single.toolbar().unwrap();
+        let (first, last) = (
+            bar.buttons().next().unwrap().1,
+            bar.buttons().last().unwrap().1,
+        );
+        assert_eq!(first.left(), 1920 - last.right());
+        assert_eq!(last.bottom(), 1080 - 24);
+    }
+
+    #[test]
+    fn quick_captures_copy_the_active_monitor_or_every_screen() {
+        for (pressed, key, expected) in [
+            (
+                Button::CaptureMonitor,
+                Key::CaptureMonitor,
+                rect(1000, 0, 3000, 1000),
+            ),
+            (Button::CaptureAll, Key::CaptureAll, rect(0, 0, 3000, 1000)),
+        ] {
+            let mut overlay = two_monitors();
+            overlay.pointer_moved_at(1, at(100, 100));
+            assert_eq!(click(&mut overlay, 1, pressed), (false, Some(Action::Copy)));
+            assert_eq!(overlay.crop(), Some(expected));
+
+            // A smaller region and its full toolbar do not narrow the capture.
+            let mut overlay = two_monitors();
+            overlay.pointer_moved_at(1, at(100, 100));
+            overlay.press();
+            overlay.pointer_moved_at(1, at(400, 300));
+            overlay.release();
+            assert_eq!(overlay.crop(), Some(rect(1200, 200, 1800, 600)));
+            assert_eq!(buttons(&overlay, 1).len(), 25);
+            assert_eq!(click(&mut overlay, 1, pressed), (false, Some(Action::Copy)));
+            assert_eq!(overlay.crop(), Some(expected));
+
+            // The shortcut ends a drag in progress and keeps a text draft.
+            let mut overlay = two_monitors();
+            overlay.use_fixture_fonts();
+            overlay.pointer_moved_at(1, at(100, 100));
+            overlay.press();
+            overlay.pointer_moved_at(1, at(900, 450));
+            overlay.release();
+            overlay.key(Key::Tool(Tool::Text));
+            overlay.pointer_moved_at(1, at(200, 200));
+            overlay.press();
+            overlay.release();
+            overlay.key(Key::Character('a'));
+            assert!(overlay.is_typing());
+            overlay.key(Key::Tool(Tool::Text));
+            overlay.pointer_moved_at(1, at(300, 300));
+            overlay.press();
+            assert_eq!(overlay.key(key), (false, Some(Action::Copy)));
+            assert_eq!(overlay.crop(), Some(expected));
+            assert_eq!(overlay.into_document().layers.len(), 1);
+        }
+        let mut single = canvas();
+        assert_eq!(single.key(Key::CaptureMonitor), (false, Some(Action::Copy)));
+        assert_eq!(single.crop(), Some(rect(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn a_drag_crosses_monitors_and_the_toolbar_has_one_owner() {
+        let mut overlay = two_monitors();
+        overlay.pointer_moved_at(0, at(500, 100));
+        overlay.press();
+        // The pressed window keeps the pointer while it moves over the next monitor.
+        overlay.pointer_moved_at(0, at(2000, 600));
+        // Another window losing the pointer or focus leaves the drag alone.
+        assert!(!overlay.reset_pointer_for(1));
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(rect(500, 100, 2000, 600)));
+        assert_eq!(buttons(&overlay, 0).len(), 25);
+        assert!(buttons(&overlay, 1).is_empty());
+        overlay.pointer_moved_at(1, at(900, 450));
+        assert!(buttons(&overlay, 0).is_empty());
+        assert_eq!(buttons(&overlay, 1).len(), 25);
+
+        // A region on one monitor keeps its toolbar there while another is active.
+        let mut overlay = two_monitors();
+        overlay.pointer_moved_at(1, at(100, 100));
+        overlay.press();
+        overlay.pointer_moved_at(1, at(400, 300));
+        overlay.release();
+        overlay.pointer_moved_at(0, at(100, 100));
+        assert_eq!(overlay.active_monitor(), 0);
+        assert!(buttons(&overlay, 0).is_empty());
+        assert_eq!(buttons(&overlay, 1).len(), 25);
+
+        overlay.pointer_moved_at(1, at(200, 200));
+        overlay.press();
+        assert!(overlay.reset_pointer_for(1));
+        assert_eq!(overlay.cursor_at(1), Cursor::Crosshair);
+        assert_eq!(overlay.crop(), Some(rect(1200, 200, 1800, 600)));
+
+        overlay.collapse(
+            View::fit((3000, 1000), (3000, 1000)).unwrap(),
+            ScaleFactor::ONE,
+        );
+        assert_eq!(overlay.monitor_count(), 1);
+        assert_eq!(overlay.crop(), Some(rect(1200, 200, 1800, 600)));
+        assert_eq!(buttons(&overlay, 0).len(), 24);
+        let mismatched = View::fit((200, 100), (200, 100)).unwrap();
+        assert!(Overlay::new_monitors(vec![]).is_none());
+        assert!(
+            Overlay::new_monitors(vec![
+                (overlay.view(), ScaleFactor::ONE),
+                (mismatched, ScaleFactor::ONE)
+            ])
+            .is_none()
         );
     }
 }

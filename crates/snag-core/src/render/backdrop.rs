@@ -1,19 +1,19 @@
 use super::RenderError;
-use crate::{image::RgbaImage, view::View};
+use crate::{geometry::PixelRect, image::RgbaImage, view::View};
 use tiny_skia::{ColorU8, Pixmap, PixmapMut};
 
-/// Holds at most one resampled capture for the lifetime of the frozen image.
+/// Holds at most one resampled copy of each view's part of the frozen image.
 pub struct Backdrop<'a> {
     pub(super) image: &'a RgbaImage,
     pub(super) mosaics: super::mosaic::MosaicCache,
-    scaled: Option<Pixmap>,
+    scaled: Vec<(PixelRect, Pixmap)>,
 }
 
 impl<'a> Backdrop<'a> {
     pub fn new(image: &'a RgbaImage) -> Self {
         Self {
             image,
-            scaled: None,
+            scaled: Vec::new(),
             mosaics: Default::default(),
         }
     }
@@ -28,11 +28,28 @@ impl<'a> Backdrop<'a> {
         if view.capture != (self.image.width(), self.image.height()) {
             return Err(RenderError::InvalidBuffer);
         }
-        if size == view.capture {
-            self.scaled = None;
-        } else if self.scaled.as_ref().map(|p| (p.width(), p.height())) != Some(size) {
-            self.scaled = Some(resample(self.image, size)?);
-        }
+        let source = view.source;
+        let cached = self.scaled.iter().position(|(s, _)| *s == source);
+        let scaled = if size == (source.width(), source.height()) {
+            if let Some(i) = cached {
+                self.scaled.swap_remove(i);
+            }
+            None
+        } else {
+            let i = match cached {
+                Some(i) => i,
+                None => {
+                    let placeholder = Pixmap::new(1, 1).ok_or(RenderError::InvalidBuffer)?;
+                    self.scaled.push((source, placeholder));
+                    self.scaled.len() - 1
+                }
+            };
+            let pixmap = &mut self.scaled[i].1;
+            if (pixmap.width(), pixmap.height()) != size {
+                *pixmap = resample(self.image, source, size)?;
+            }
+            Some(&self.scaled[i].1)
+        };
 
         let width = frame.width() as usize;
         for (y, row) in frame
@@ -43,12 +60,13 @@ impl<'a> Backdrop<'a> {
             .enumerate()
         {
             let dest = &mut row[b.left() as usize..b.right() as usize];
-            let start = y * size.0 as usize;
-            let end = start + size.0 as usize;
-            if let Some(scaled) = &self.scaled {
-                dest.copy_from_slice(&scaled.pixels()[start..end]);
+            if let Some(scaled) = scaled {
+                let start = y * size.0 as usize;
+                dest.copy_from_slice(&scaled.pixels()[start..start + size.0 as usize]);
             } else {
-                let src = &self.image.pixels().as_chunks::<4>().0[start..end];
+                let start = (source.top() as usize + y) * self.image.width() as usize
+                    + source.left() as usize;
+                let src = &self.image.pixels().as_chunks::<4>().0[start..start + size.0 as usize];
                 for (pixel, &[r, g, b, a]) in dest.iter_mut().zip(src) {
                     *pixel = ColorU8::from_rgba(r, g, b, a).premultiply();
                 }
@@ -113,32 +131,36 @@ fn sample_axis(i: u32, src: u32, dst: u32) -> (usize, usize, u32) {
 }
 
 /// Interpolate premultiplied channels so transparent source colors cannot bleed.
-fn resample(image: &RgbaImage, (width, height): (u32, u32)) -> Result<Pixmap, RenderError> {
+fn resample(
+    image: &RgbaImage,
+    part: PixelRect,
+    (width, height): (u32, u32),
+) -> Result<Pixmap, RenderError> {
     let mut out = Pixmap::new(width, height).ok_or(RenderError::InvalidBuffer)?;
-    let source = image.pixels().as_chunks::<4>().0;
     let stride = image.width() as usize;
+    let source = &image.pixels().as_chunks::<4>().0[part.top() as usize * stride..];
+    let (left, right) = (part.left() as usize, part.right() as usize);
     let rows = out
         .data_mut()
         .as_chunks_mut::<4>()
         .0
         .chunks_exact_mut(width as usize);
 
-    if width.checked_mul(2) == Some(image.width()) && height.checked_mul(2) == Some(image.height())
-    {
+    if width.checked_mul(2) == Some(part.width()) && height.checked_mul(2) == Some(part.height()) {
         for (row, pair) in rows.zip(source.chunks_exact(stride * 2)) {
             let (top, bottom) = pair.split_at(stride);
-            halve_row(top, bottom, row);
+            halve_row(&top[left..right], &bottom[left..right], row);
         }
         return Ok(out);
     }
 
     let columns: Vec<_> = (0..width)
-        .map(|x| sample_axis(x, image.width(), width))
+        .map(|x| sample_axis(x, part.width(), width))
         .collect();
     for (y, row) in rows.enumerate() {
-        let (y0, y1, fy) = sample_axis(y as u32, image.height(), height);
-        let top = &source[y0 * stride..(y0 + 1) * stride];
-        let bottom = &source[y1 * stride..(y1 + 1) * stride];
+        let (y0, y1, fy) = sample_axis(y as u32, part.height(), height);
+        let top = &source[y0 * stride..(y0 + 1) * stride][left..right];
+        let bottom = &source[y1 * stride..(y1 + 1) * stride][left..right];
         for (pixel, &(x0, x1, fx)) in row.iter_mut().zip(&columns) {
             let [tl, tr, bl, br] = [top[x0], top[x1], bottom[x0], bottom[x1]].map(premultiply);
             for ch in 0..4 {
@@ -204,9 +226,10 @@ mod tests {
                 }
             }
             let image = RgbaImage::new(src.0, src.1, pixels).unwrap();
-            let out = resample(&image, size).unwrap();
+            let whole = PixelRect::new(0, 0, src.0, src.1).unwrap();
+            let out = resample(&image, whole, size).unwrap();
             assert_eq!((out.width(), out.height()), size);
-            assert_eq!(out.data(), resample(&image, size).unwrap().data());
+            assert_eq!(out.data(), resample(&image, whole, size).unwrap().data());
             let tolerance = if src == (size.0 * 2, size.1 * 2) {
                 0
             } else {

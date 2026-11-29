@@ -58,6 +58,14 @@ impl Selection {
         })
     }
 
+    pub fn from_rect(rect: PixelRect, image_width: u32, image_height: u32) -> Option<Self> {
+        (rect.right() <= image_width && rect.bottom() <= image_height).then_some(Self {
+            rect,
+            image_width,
+            image_height,
+        })
+    }
+
     pub fn rect(self) -> PixelRect {
         self.rect
     }
