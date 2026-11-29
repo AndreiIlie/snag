@@ -1,15 +1,18 @@
 use crate::geometry::{PixelPoint, PixelRect, Point};
 
-/// The capture and its centred, aspect-preserving fit in physical window pixels.
+/// The part of the capture a window shows and where it lands in physical window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub(crate) capture: (u32, u32),
+    pub(crate) source: PixelRect,
     pub(crate) window: (u32, u32),
     pub(crate) bounds: PixelRect,
-    pub(crate) scale: f64,
+    pub(crate) scale_x: f64,
+    pub(crate) scale_y: f64,
 }
 
 impl View {
+    /// The whole capture, centred and aspect-preserving.
     pub fn fit(capture: (u32, u32), window: (u32, u32)) -> Option<Self> {
         let (cw, ch) = capture;
         let (ww, wh) = window;
@@ -23,39 +26,73 @@ impl View {
         let top = (wh - height) / 2;
         Some(Self {
             capture,
+            source: PixelRect::new(0, 0, cw, ch)?,
             window,
-            scale,
+            scale_x: scale,
+            scale_y: scale,
             bounds: PixelRect::new(left, top, left + width, top + height)?,
         })
     }
 
+    /// One monitor's slice of the capture, filling its window edge to edge.
+    pub fn slice(capture: (u32, u32), source: PixelRect, window: (u32, u32)) -> Option<Self> {
+        if source.right() > capture.0 || source.bottom() > capture.1 {
+            return None;
+        }
+        Some(Self {
+            capture,
+            source,
+            window,
+            bounds: PixelRect::new(0, 0, window.0, window.1)?,
+            scale_x: f64::from(window.0) / f64::from(source.width()),
+            scale_y: f64::from(window.1) / f64::from(source.height()),
+        })
+    }
+
+    /// Points outside the window continue linearly, so a drag crosses into the
+    /// neighbouring monitor's part of the capture.
     pub fn capture_point(self, point: Point) -> Option<PixelPoint> {
-        fn axis(p: f64, start: u32, end: u32, extent: u32, scale: f64) -> i64 {
+        fn axis(p: f64, (start, end): (u32, u32), (first, last): (u32, u32), scale: f64) -> i64 {
             let pixel = p.floor();
             if pixel == f64::from(start) {
-                0
+                i64::from(first)
             } else if pixel == f64::from(end - 1) {
-                i64::from(extent)
+                i64::from(last)
             } else {
-                ((p - f64::from(start)) / scale).round() as i64
+                i64::from(first) + ((p - f64::from(start)) / scale).round() as i64
             }
         }
-        let b = self.bounds;
+        let (b, s) = (self.bounds, self.source);
         (point.x.is_finite() && point.y.is_finite()).then(|| PixelPoint {
-            x: axis(point.x, b.left(), b.right(), self.capture.0, self.scale),
-            y: axis(point.y, b.top(), b.bottom(), self.capture.1, self.scale),
+            x: axis(
+                point.x,
+                (b.left(), b.right()),
+                (s.left(), s.right()),
+                self.scale_x,
+            ),
+            y: axis(
+                point.y,
+                (b.top(), b.bottom()),
+                (s.top(), s.bottom()),
+                self.scale_y,
+            ),
         })
     }
 
     pub fn window_point(self, point: PixelPoint) -> PixelPoint {
-        let b = self.bounds;
+        let (b, s) = (self.bounds, self.source);
+        let axis = |p: i64, first: u32, start: u32, scale: f64| {
+            ((p - i64::from(first)) as f64 * scale + f64::from(start)).round() as i64
+        };
         PixelPoint {
-            x: (point.x as f64 * self.scale + f64::from(b.left())).round() as i64,
-            y: (point.y as f64 * self.scale + f64::from(b.top())).round() as i64,
+            x: axis(point.x, s.left(), b.left(), self.scale_x),
+            y: axis(point.y, s.top(), b.top(), self.scale_y),
         }
     }
 
-    pub fn window_rect(self, rect: PixelRect) -> PixelRect {
+    /// The window pixels showing `rect`, or None when this view shows none of it.
+    pub fn window_rect(self, rect: PixelRect) -> Option<PixelRect> {
+        let rect = rect.intersection(self.source)?;
         let start = self.window_point(PixelPoint {
             x: rect.left().into(),
             y: rect.top().into(),
@@ -73,7 +110,6 @@ impl View {
             (end.x as u32).clamp(left + 1, b.right()),
             (end.y as u32).clamp(top + 1, b.bottom()),
         )
-        .unwrap()
     }
 }
 
@@ -104,8 +140,38 @@ mod tests {
             assert_eq!(p((at.x as i32, at.y as i32)), middle);
             assert_eq!(
                 view.window_rect(PixelRect::new(0, 0, 200, 100).unwrap()),
-                view.bounds
+                Some(view.bounds)
             );
         }
+    }
+
+    #[test]
+    fn slices_fill_their_window_and_share_the_seam_between_monitors() {
+        let capture = (300, 100);
+        let rect = |l, t, r, b| PixelRect::new(l, t, r, b).unwrap();
+        // A 1:1 monitor beside one shown at half size.
+        let left = View::slice(capture, rect(0, 0, 100, 100), (100, 100)).unwrap();
+        let right = View::slice(capture, rect(100, 0, 300, 100), (100, 50)).unwrap();
+        assert_eq!(left.bounds, rect(0, 0, 100, 100));
+        assert_eq!(right.bounds, rect(0, 0, 100, 50));
+        let at = |view: View, x: f64, y: f64| view.capture_point(Point { x, y }).unwrap();
+        assert_eq!(at(left, 0., 0.), PixelPoint { x: 0, y: 0 });
+        assert_eq!(at(left, 99., 99.), PixelPoint { x: 100, y: 100 });
+        assert_eq!(at(right, 0., 0.), PixelPoint { x: 100, y: 0 });
+        assert_eq!(at(right, 99., 49.), PixelPoint { x: 300, y: 100 });
+        assert_eq!(at(right, 25., 10.), PixelPoint { x: 150, y: 20 });
+        // A drag that leaves the left window keeps counting into the right slice.
+        assert_eq!(at(left, 150., 40.), PixelPoint { x: 150, y: 40 });
+        assert_eq!(at(right, -10., 5.), PixelPoint { x: 80, y: 10 });
+        assert_eq!(
+            right.window_point(PixelPoint { x: 150, y: 20 }),
+            PixelPoint { x: 25, y: 10 }
+        );
+        let across = rect(50, 10, 200, 60);
+        assert_eq!(left.window_rect(across), Some(rect(50, 10, 100, 60)));
+        assert_eq!(right.window_rect(across), Some(rect(0, 5, 50, 30)));
+        assert_eq!(left.window_rect(rect(100, 0, 200, 50)), None);
+        assert!(View::slice(capture, rect(100, 0, 301, 100), (100, 50)).is_none());
+        assert!(View::slice(capture, rect(100, 0, 300, 100), (0, 50)).is_none());
     }
 }

@@ -6,6 +6,7 @@ mod font;
 pub mod geometry;
 pub mod history;
 pub mod image;
+pub mod monitor;
 pub mod overlay;
 pub mod platform;
 pub mod render;

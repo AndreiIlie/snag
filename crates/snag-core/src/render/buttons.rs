@@ -137,6 +137,17 @@ pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
                 );
                 continue;
             }
+            Button::CaptureMonitor => {
+                icon.push_rect(Rect::from_xywh(6., 8., 20., 13.).unwrap());
+                polyline(&mut icon, &[(16., 21.), (16., 25.)]);
+                polyline(&mut icon, &[(11., 25.), (21., 25.)]);
+            }
+            Button::CaptureAll => {
+                for x in [4., 17.] {
+                    icon.push_rect(Rect::from_xywh(x, 10., 11., 9.).unwrap());
+                    polyline(&mut icon, &[(x + 3., 23.), (x + 8., 23.)]);
+                }
+            }
             Button::Close(Action::Copy) => {
                 icon.move_to(10.0, 20.0);
                 icon.line_to(8.0, 20.0);

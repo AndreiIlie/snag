@@ -3,6 +3,7 @@ mod cli;
 mod clipboard;
 mod clock;
 mod file_uri;
+mod monitors;
 mod overlay;
 mod run;
 mod save_dialog;

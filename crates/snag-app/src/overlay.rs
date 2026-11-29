@@ -1,10 +1,14 @@
 use crate::run::{Choice, OverlayWindow};
 use snag_core::{
     annotation::Tool,
-    geometry::{Point, ScaleFactor},
+    geometry::{PixelRect, Point, ScaleFactor},
+    monitor::{
+        PixelMonitor, WindowMonitor, map_wayland_layout, map_x11_layout, pair_wayland_monitors,
+        slice_fits_window,
+    },
     overlay::{Cursor, Key, Overlay},
     platform::Screenshot,
-    render::{Backdrop, pack_frame, render_overlay},
+    render::{Backdrop, pack_frame, render_overlay_for},
     selection::Handle,
     toolbar::Action,
     view::View,
@@ -17,8 +21,12 @@ use winit::{
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle},
     keyboard::{Key as LogicalKey, ModifiersState, NamedKey},
-    platform::wayland::WindowAttributesExtWayland,
-    window::{CursorIcon, Fullscreen, Window, WindowId},
+    monitor::MonitorHandle,
+    platform::{
+        wayland::{ActiveEventLoopExtWayland, MonitorHandleExtWayland, WindowAttributesExtWayland},
+        x11::MonitorHandleExtX11,
+    },
+    window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
 };
 
 pub struct FullscreenOverlay;
@@ -28,12 +36,12 @@ impl OverlayWindow for FullscreenOverlay {
         let capture = (shot.image.width(), shot.image.height());
         let mut app = App {
             capture,
-            size: PhysicalSize::new(0, 0),
             model: Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE),
             backdrop: Backdrop::new(&shot.image),
-            surface: None,
+            context: None,
+            slots: Vec::new(),
+            slices: Vec::new(),
             modifiers: ModifiersState::empty(),
-            cursor: None,
             result: None,
         };
         EventLoop::new()?.run_app(&mut app)?;
@@ -46,62 +54,216 @@ impl OverlayWindow for FullscreenOverlay {
     }
 }
 
+/// One window and what was last learnt of it, so a redraw asks the display nothing.
+struct Slot {
+    window: Rc<Window>,
+    surface: Surface<OwnedDisplayHandle, Rc<Window>>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    cursor: Option<Cursor>,
+}
+
 struct App<'a> {
     capture: (u32, u32),
-    size: PhysicalSize<u32>,
     model: Overlay,
     backdrop: Backdrop<'a>,
-    surface: Option<Surface<OwnedDisplayHandle, Rc<Window>>>,
+    context: Option<Context<OwnedDisplayHandle>>,
+    slots: Vec<Slot>,
+    // Each monitor window's slice of the capture. Empty for the single overview window.
+    slices: Vec<PixelRect>,
     modifiers: ModifiersState,
-    cursor: Option<Cursor>,
     result: Option<Result<Action, Box<dyn Error>>>,
+}
+
+/// Each monitor a window can fill and its slice of the capture, or None when the
+/// session's layout does not explain the capture.
+fn monitor_layout(
+    events: &ActiveEventLoop,
+    capture: (u32, u32),
+) -> Option<Vec<(MonitorHandle, PixelRect)>> {
+    let handles: Vec<_> = events.available_monitors().collect();
+    if events.is_wayland() {
+        let mapped = map_wayland_layout(&crate::monitors::query_wayland_monitors()?, capture)?;
+        let available: Vec<_> = handles
+            .iter()
+            .map(|h| WindowMonitor {
+                native_id: MonitorHandleExtWayland::native_id(h),
+                name: h.name(),
+            })
+            .collect();
+        let pairs = pair_wayland_monitors(&mapped, &available)?;
+        Some(
+            mapped
+                .iter()
+                .zip(pairs)
+                .map(|(m, i)| (handles[i].clone(), m.slice))
+                .collect(),
+        )
+    } else {
+        // The X11 capture is the root window, which monitor positions already address.
+        let monitors = handles
+            .iter()
+            .map(|h| {
+                // A zero id marks the placeholder monitor of a server without RandR.
+                (MonitorHandleExtX11::native_id(h) != 0).then(|| PixelMonitor {
+                    x: h.position().x,
+                    y: h.position().y,
+                    width: h.size().width,
+                    height: h.size().height,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mapped = map_x11_layout(&monitors, capture)?;
+        Some(
+            mapped
+                .into_iter()
+                .map(|(i, slice)| (handles[i].clone(), slice))
+                .collect(),
+        )
+    }
 }
 
 impl App<'_> {
     fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
-        let attributes = Window::default_attributes()
+        self.context = Some(Context::new(events.owned_display_handle())?);
+        if let Some(layout) = monitor_layout(events, self.capture).filter(|l| l.len() > 1)
+            && self.open_monitors(events, &layout).is_ok()
+        {
+            return Ok(());
+        }
+        self.open_overview(events)
+    }
+
+    fn slot(
+        &self,
+        events: &ActiveEventLoop,
+        attributes: WindowAttributes,
+    ) -> Result<Slot, Box<dyn Error>> {
+        let attributes = attributes
             .with_title("snag")
             .with_name("snag", "snag")
-            .with_decorations(false)
-            .with_fullscreen(Some(Fullscreen::Borderless(None)));
+            .with_decorations(false);
         let window = Rc::new(events.create_window(attributes)?);
-        let context = Context::new(events.owned_display_handle())?;
-        self.surface = Some(Surface::new(&context, window.clone())?);
-        self.resize(window.inner_size(), window.scale_factor());
+        let surface = Surface::new(self.context.as_ref().unwrap(), window.clone())?;
         window.set_cursor(CursorIcon::Crosshair);
-        self.cursor = Some(Cursor::Crosshair);
         window.request_redraw();
+        Ok(Slot {
+            size: window.inner_size(),
+            scale: window.scale_factor(),
+            cursor: Some(Cursor::Crosshair),
+            window,
+            surface,
+        })
+    }
+
+    /// One fullscreen window per monitor, each showing its own slice. An error
+    /// closes the windows opened so far.
+    fn open_monitors(
+        &mut self,
+        events: &ActiveEventLoop,
+        layout: &[(MonitorHandle, PixelRect)],
+    ) -> Result<(), Box<dyn Error>> {
+        let mut slots = Vec::with_capacity(layout.len());
+        let mut views = Vec::with_capacity(layout.len());
+        for (handle, slice) in layout {
+            let mut attributes = Window::default_attributes()
+                .with_fullscreen(Some(Fullscreen::Borderless(Some(handle.clone()))));
+            if !events.is_wayland() {
+                // Start on the monitor so the window manager fullscreens it there.
+                attributes = attributes
+                    .with_position(handle.position())
+                    .with_inner_size(handle.size());
+            }
+            let slot = self.slot(events, attributes)?;
+            let shown = (slice.width(), slice.height());
+            // A window with no size yet draws nothing until its first resize.
+            let window = Some(slot.size.into())
+                .filter(|&(width, height): &(u32, u32)| width != 0 && height != 0)
+                .unwrap_or(shown);
+            if !slice_fits_window(shown, window) {
+                return Err("a monitor window does not fit its slice".into());
+            }
+            let view = View::slice(self.capture, *slice, window).ok_or("invalid slice")?;
+            views.push((
+                view,
+                ScaleFactor::new(slot.scale).unwrap_or(ScaleFactor::ONE),
+            ));
+            slots.push(slot);
+        }
+        self.model = Overlay::new_monitors(views).ok_or("no monitors")?;
+        self.slots = slots;
+        self.slices = layout.iter().map(|(_, slice)| *slice).collect();
         Ok(())
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>, scale: f64) -> bool {
-        let was_empty = self.size.width == 0 || self.size.height == 0;
-        self.size = size;
-        let Some(view) = View::fit(self.capture, size.into()) else {
-            return false;
-        };
-        self.model
-            .set_view(view, ScaleFactor::new(scale).unwrap_or(ScaleFactor::ONE))
-            || was_empty
+    /// The single window showing the whole capture fitted, replacing any monitor windows.
+    fn open_overview(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
+        self.slots.clear();
+        self.slices.clear();
+        let attributes =
+            Window::default_attributes().with_fullscreen(Some(Fullscreen::Borderless(None)));
+        let slot = self.slot(events, attributes)?;
+        let view = View::fit(self.capture, slot.size.into())
+            .or(View::fit(self.capture, self.capture))
+            .ok_or("empty capture")?;
+        self.model.collapse(
+            view,
+            ScaleFactor::new(slot.scale).unwrap_or(ScaleFactor::ONE),
+        );
+        self.slots.push(slot);
+        Ok(())
     }
 
-    fn redraw(&mut self, window: &Window) -> Result<(), Box<dyn Error>> {
-        let size = self.size;
-        let (Some(width), Some(height)) =
-            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
+    fn resize(
+        &mut self,
+        events: &ActiveEventLoop,
+        index: usize,
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> bool {
+        let slot = &mut self.slots[index];
+        let was_empty = slot.size.width == 0 || slot.size.height == 0;
+        slot.size = size;
+        slot.scale = scale;
+        let view = match self.slices.get(index) {
+            None => View::fit(self.capture, size.into()),
+            Some(_) if size.width == 0 || size.height == 0 => None,
+            Some(slice) if slice_fits_window((slice.width(), slice.height()), size.into()) => {
+                View::slice(self.capture, *slice, size.into())
+            }
+            Some(_) => {
+                // The window would stretch its slice: show the fitted overview instead.
+                if let Err(e) = self.open_overview(events) {
+                    self.finish(events, Err(e));
+                }
+                return true;
+            }
+        };
+        let Some(view) = view else {
+            return false;
+        };
+        let scale = ScaleFactor::new(scale).unwrap_or(ScaleFactor::ONE);
+        self.model.set_view_at(index, view, scale) || was_empty
+    }
+
+    fn redraw(&mut self, index: usize) -> Result<(), Box<dyn Error>> {
+        let slot = &mut self.slots[index];
+        let (Some(width), Some(height)) = (
+            NonZeroU32::new(slot.size.width),
+            NonZeroU32::new(slot.size.height),
+        ) else {
             return Ok(());
         };
-        let surface = self.surface.as_mut().unwrap();
-        surface.resize(width, height)?;
-        let mut buffer = surface.buffer_mut()?;
-        render_overlay(
+        slot.surface.resize(width, height)?;
+        let mut buffer = slot.surface.buffer_mut()?;
+        render_overlay_for(
             &mut self.backdrop,
             &self.model,
+            index,
             bytemuck::cast_slice_mut(&mut buffer),
         )?;
         pack_frame(&mut buffer);
-        window.pre_present_notify();
+        slot.window.pre_present_notify();
         buffer.present()?;
         Ok(())
     }
@@ -114,37 +276,45 @@ impl App<'_> {
 
 impl ApplicationHandler for App<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.surface.is_none()
+        if self.context.is_none()
             && let Err(e) = self.open(events)
         {
             self.finish(events, Err(e));
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(surface) = &self.surface else { return };
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(index) = self.slots.iter().position(|s| s.window.id() == id) else {
+            return;
+        };
         if self.result.is_some() {
             return;
         }
-        let window = surface.window().clone();
         let mut action = None;
         let redraw = match event {
             WindowEvent::RedrawRequested => {
-                if let Err(e) = self.redraw(&window) {
+                if let Err(e) = self.redraw(index) {
                     self.finish(events, Err(e));
                 }
                 false
             }
-            WindowEvent::Resized(size) => self.resize(size, window.scale_factor()),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.resize(window.inner_size(), scale_factor)
+            WindowEvent::Resized(size) => {
+                let scale = self.slots[index].scale;
+                self.resize(events, index, size, scale)
             }
-            WindowEvent::CursorMoved { position, .. } => self.model.pointer_moved(Point {
-                x: position.x,
-                y: position.y,
-            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = self.slots[index].size;
+                self.resize(events, index, size, scale_factor)
+            }
+            WindowEvent::CursorMoved { position, .. } => self.model.pointer_moved_at(
+                index,
+                Point {
+                    x: position.x,
+                    y: position.y,
+                },
+            ),
             WindowEvent::CursorLeft { .. } => {
-                self.model.pointer_left();
+                self.model.pointer_left_at(index);
                 false
             }
             WindowEvent::MouseInput {
@@ -183,9 +353,12 @@ impl ApplicationHandler for App<'_> {
                 );
                 changed
             }
+            WindowEvent::Focused(true) => self.model.focus_monitor(index),
+            // Focus moving to another monitor's window leaves that window's gesture
+            // alone, and the pointer hovers where it did.
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
-                self.model.reset_pointer()
+                self.model.cancel_gesture_for(index)
             }
             WindowEvent::CloseRequested => {
                 action = Some(Action::Cancel);
@@ -197,22 +370,25 @@ impl ApplicationHandler for App<'_> {
             self.finish(events, Ok(action));
             return;
         }
-        let cursor = self.model.cursor();
-        if self.cursor != Some(cursor) {
-            let icon = match cursor {
-                Cursor::Arrow => CursorIcon::Default,
-                Cursor::Move => CursorIcon::Move,
-                Cursor::Crosshair => CursorIcon::Crosshair,
-                Cursor::Resize(Handle::TopLeft | Handle::BottomRight) => CursorIcon::NwseResize,
-                Cursor::Resize(Handle::TopRight | Handle::BottomLeft) => CursorIcon::NeswResize,
-                Cursor::Resize(Handle::Left | Handle::Right) => CursorIcon::EwResize,
-                Cursor::Resize(Handle::Top | Handle::Bottom) => CursorIcon::NsResize,
-            };
-            window.set_cursor(icon);
-            self.cursor = Some(cursor);
-        }
-        if redraw {
-            window.request_redraw();
+        // The windows share one selection, so a change repaints them all.
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let cursor = self.model.cursor_at(index);
+            if slot.cursor != Some(cursor) {
+                let icon = match cursor {
+                    Cursor::Arrow => CursorIcon::Default,
+                    Cursor::Move => CursorIcon::Move,
+                    Cursor::Crosshair => CursorIcon::Crosshair,
+                    Cursor::Resize(Handle::TopLeft | Handle::BottomRight) => CursorIcon::NwseResize,
+                    Cursor::Resize(Handle::TopRight | Handle::BottomLeft) => CursorIcon::NeswResize,
+                    Cursor::Resize(Handle::Left | Handle::Right) => CursorIcon::EwResize,
+                    Cursor::Resize(Handle::Top | Handle::Bottom) => CursorIcon::NsResize,
+                };
+                slot.window.set_cursor(icon);
+                slot.cursor = Some(cursor);
+            }
+            if redraw {
+                slot.window.request_redraw();
+            }
         }
     }
 }
@@ -275,6 +451,8 @@ fn shortcut(key: LogicalKey<&str>, modifiers: ModifiersState) -> Option<Key> {
                 return match c {
                     b'c' => Some(Key::Copy),
                     b's' => Some(Key::Save),
+                    b'm' => Some(Key::CaptureMonitor),
+                    b'a' => Some(Key::CaptureAll),
                     b'z' => Some(Key::Undo),
                     _ => None,
                 };
@@ -333,6 +511,14 @@ mod tests {
             keys(true, Character("c"), Some("c"), Mods::CONTROL, false),
             [Key::Copy]
         );
+        assert_eq!(
+            keys(true, Character("m"), Some("m"), Mods::CONTROL, false),
+            [Key::CaptureMonitor]
+        );
+        assert_eq!(
+            keys(true, Character("a"), Some("\u{1}"), Mods::CONTROL, false),
+            [Key::CaptureAll]
+        );
         assert!(keys(true, Character("v"), Some("v"), Mods::CONTROL, false).is_empty());
         for typing in [true, false] {
             assert!(keys(typing, Named(NamedKey::Enter), Some("\r"), plain, true).is_empty());
@@ -353,6 +539,8 @@ mod tests {
         for (c, mods, expected) in [
             ("c", ModifiersState::CONTROL, Some(Key::Copy)),
             ("s", ModifiersState::CONTROL, Some(Key::Save)),
+            ("m", ModifiersState::CONTROL, Some(Key::CaptureMonitor)),
+            ("a", ModifiersState::CONTROL, Some(Key::CaptureAll)),
             ("z", ModifiersState::CONTROL, Some(Key::Undo)),
             (
                 "Z",
