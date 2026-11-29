@@ -5,7 +5,7 @@ use crate::{
 };
 use std::borrow::Borrow;
 use tiny_skia::{
-    Color, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, PixmapRef, Rect, Stroke, Transform,
+    Color, LineCap, LineJoin, PathBuilder, PixmapMut, PixmapRef, Rect, Stroke, Transform,
 };
 
 pub(crate) fn draw_layers<'a, M: Borrow<Mosaic>>(
@@ -180,19 +180,6 @@ pub(super) fn marker(
     }
 }
 
-pub(super) fn fill_border(frame: &mut PixmapMut<'_>, clip: PixelRect, [l, t, r, b]: [f32; 4]) {
-    if let Some(rect) = Rect::from_ltrb(
-        l.max(clip.left() as f32),
-        t.max(clip.top() as f32),
-        r.min(clip.right() as f32),
-        b.min(clip.bottom() as f32),
-    ) {
-        let mut paint = Paint {
-            anti_alias: false,
-            ..Paint::default()
-        };
-        let [red, green, blue, alpha] = super::BORDER;
-        paint.set_color_rgba8(red, green, blue, alpha);
-        frame.fill_rect(rect, &paint, Transform::identity(), None);
-    }
+pub(super) fn fill_border(frame: &mut PixmapMut<'_>, clip: PixelRect, edge: [f32; 4]) {
+    super::fill_clipped(frame, clip, edge, super::BORDER);
 }
