@@ -1,7 +1,7 @@
 use crate::{
     cli::{Command, Destination},
     clock::Clock,
-    run::{Choice, OverlayWindow, RunError, SaveDialog, run},
+    run::{Choice, OverlayWindow, RunError, SaveDialog, run, save_png, write_file_with},
 };
 use snag_core::{
     config::Config,
@@ -16,7 +16,9 @@ use snag_core::{
     view::View,
 };
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicUsize, Ordering},
@@ -639,4 +641,68 @@ fn gui_copy_and_save_deliver_the_drawn_annotation_in_the_crop() {
         let i = (35 * 100 + 50) * 4;
         assert_eq!(&result.pixels()[i..i + 4], &[255, 0, 0, 255]);
     }
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn failed_save_keeps_the_existing_file_and_removes_the_temp_file() {
+    let dir = TempDir::new();
+    let path = dir.0.join("shot.png");
+    fs::write(&path, b"old").unwrap();
+    let error = write_file_with(&path, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("disk full"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "disk full");
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(entries(&dir.0), ["shot.png"]);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let error = save_png(&path, b"new").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(mode(&path), 0o444);
+    assert_eq!(entries(&dir.0), ["shot.png"]);
+}
+
+#[test]
+fn save_creates_and_replaces_regular_files_keeping_their_permissions() {
+    let dir = TempDir::new();
+    let path = dir.0.join("shot.png");
+    save_png(&path, b"new").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    for permissions in [0o600, 0o666] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(permissions)).unwrap();
+        save_png(&path, b"replaced").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replaced");
+        assert_eq!(mode(&path), permissions);
+    }
+    assert_eq!(entries(&dir.0), ["shot.png"]);
+}
+
+#[test]
+fn save_writes_devices_and_symlink_targets_in_place() {
+    save_png(Path::new("/dev/null"), b"png").unwrap();
+    let dir = TempDir::new();
+    let target = dir.0.join("target.png");
+    let link = dir.0.join("link.png");
+    fs::write(&target, b"old").unwrap();
+    symlink(&target, &link).unwrap();
+    save_png(&link, b"new").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert_eq!(entries(&dir.0), ["link.png", "target.png"]);
 }

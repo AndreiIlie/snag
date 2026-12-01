@@ -10,8 +10,13 @@ use snag_core::{
 };
 use std::{
     error::Error,
-    fmt, fs,
+    fmt,
+    fs::{self, File, OpenOptions, Permissions},
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -150,7 +155,7 @@ fn deliver(
     let save = file
         .and_then(|path| {
             if let Some(path) = path {
-                fs::write(&path, png)
+                save_png(&path, png)
                     .map_err(|e| format!("could not save {}: {e}", path.display()))?;
             }
             Ok(())
@@ -164,5 +169,77 @@ fn deliver(
     match (save, clipboard) {
         (None, None) => Ok(()),
         (save, clipboard) => Err(RunError::Destinations { save, clipboard }),
+    }
+}
+
+pub(crate) fn save_png(path: &Path, png: &[u8]) -> io::Result<()> {
+    write_file_with(path, |file| file.write_all(png))
+}
+
+/// Writes a regular or new file through a synced sibling temp file renamed
+/// over `path`, so a failed write never truncates an existing file. Other
+/// targets, such as devices and symlinks, are written in place.
+pub(crate) fn write_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mode = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            OpenOptions::new().write(true).open(path)?;
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Ok(_) => return write(&mut File::create(path)?),
+        Err(e) => return Err(e),
+    };
+    let (Some(_), Some(dir)) = (path.file_name(), path.parent()) else {
+        return write(&mut File::create(path)?);
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let (mut temp, mut file) = create_temp(dir, mode)?;
+    if let Some(mode) = mode {
+        file.set_permissions(Permissions::from_mode(mode))?;
+    }
+    write(&mut file)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp.path, path)?;
+    temp.keep = true;
+    Ok(())
+}
+
+struct TempFile {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_temp(dir: &Path, mode: Option<u32>) -> io::Result<(TempFile, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    let mut attempts = 0;
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".snag-tmp-{}-{id}", process::id()));
+        match options.open(&path) {
+            Ok(file) => return Ok((TempFile { path, keep: false }, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => attempts += 1,
+            Err(e) => return Err(e),
+        }
     }
 }
