@@ -65,7 +65,7 @@ pub(crate) struct WindowHover {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapButton {
     // Capture pixels, so a button centered at a monitor seam spans both views.
-    Centered(PixelRect),
+    Centered { start: PixelPoint, end: PixelPoint },
     // A visible part on the pointer's monitor, in physical window pixels.
     Exposed { monitor: usize, rect: PixelRect },
 }
@@ -74,10 +74,13 @@ impl WindowHover {
     /// Unclipped physical button edges for drawing its icon across a monitor seam.
     pub(crate) fn button_edges(self, monitor: usize, view: View) -> Option<[i64; 4]> {
         match self.button {
-            SnapButton::Centered(rect) => {
-                rect.intersection(view.source)?;
-                let [l, t, r, b] = view.window_edges(rect);
-                (l < r && t < b).then_some([l, t, r, b])
+            SnapButton::Centered { start, end } => {
+                let frame = view.visible_pixels(self.rect)?;
+                let a = view.window_point(start);
+                let b = view.window_point(end);
+                (a.x.max(i64::from(frame.left())) < b.x.min(i64::from(frame.right()))
+                    && a.y.max(i64::from(frame.top())) < b.y.min(i64::from(frame.bottom())))
+                .then_some([a.x, a.y, b.x, b.y])
             }
             SnapButton::Exposed {
                 monitor: owner,
@@ -106,12 +109,10 @@ fn center(rect: PixelRect) -> PixelPoint {
     }
 }
 
-fn centered_button(part: PixelRect, width: u32, height: u32) -> PixelRect {
-    let width = width.clamp(1, part.width());
-    let height = height.clamp(1, part.height());
-    let x = part.left() + (part.width() / 2 - width / 2);
-    let y = part.top() + (part.height() / 2 - height / 2);
-    PixelRect::new(x, y, x + width, y + height).unwrap()
+fn centered_button(part: PixelRect, side: u32) -> PixelRect {
+    let x = part.left() + (part.width() / 2 - side / 2);
+    let y = part.top() + (part.height() / 2 - side / 2);
+    PixelRect::new(x, y, x + side, y + side).unwrap()
 }
 
 // Largest centered pixel span that stops before [start, end).
@@ -155,17 +156,32 @@ fn exposed_part(
 impl Overlay {
     /// Install the frozen frames and any known display slices, in capture pixels.
     /// Keeping the slices excludes gaps even when the whole desktop is shown fitted.
-    pub fn set_windows(&mut self, mut windows: Vec<WindowFrame>, outputs: Vec<PixelRect>) {
+    pub fn set_windows(&mut self, windows: Vec<WindowFrame>, outputs: Vec<PixelRect>) {
+        let frames = windows
+            .into_iter()
+            .map(|frame| (frame, center(frame.rect)))
+            .collect();
+        self.set_windows_with_centers(frames, outputs);
+    }
+
+    /// Supply the original frame center in signed capture pixels when the frame
+    /// rectangle has already been clipped to the capture or an output.
+    pub fn set_windows_with_centers(
+        &mut self,
+        mut windows: Vec<(WindowFrame, PixelPoint)>,
+        outputs: Vec<PixelRect>,
+    ) {
         let (w, h) = self.capture();
         let image = PixelRect::new(0, 0, w, h).unwrap();
-        windows.retain_mut(|window| {
+        windows.retain_mut(|(window, _)| {
             let Some(rect) = window.rect.intersection(image) else {
                 return false;
             };
             window.rect = rect;
             true
         });
-        windows.sort_by_key(|window| std::cmp::Reverse((window.stack.layer, window.stack.order)));
+        windows
+            .sort_by_key(|(window, _)| std::cmp::Reverse((window.stack.layer, window.stack.order)));
         self.windows = windows;
         self.window_outputs = if outputs.is_empty() {
             self.monitors.iter().map(|m| m.view.source).collect()
@@ -173,6 +189,12 @@ impl Overlay {
             outputs
         };
         self.refresh_hover();
+    }
+
+    pub(crate) fn displayed_pixels(&self, view: View) -> impl Iterator<Item = PixelRect> {
+        self.window_outputs
+            .iter()
+            .filter_map(move |&output| view.visible_pixels(output))
     }
 
     pub(super) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
@@ -187,14 +209,14 @@ impl Overlay {
             view.visible_pixels(window.rect)
                 .is_some_and(|r| r.contains(at))
         };
-        let index = self.windows.iter().position(hits)?;
-        let stack = self.windows[index].stack;
+        let index = self.windows.iter().position(|(frame, _)| hits(frame))?;
+        let stack = self.windows[index].0.stack;
         // The first hit is foremost in its own workspace. Any hit in another
         // workspace on this layer, or tied in the same workspace, is ambiguous.
         let ambiguous = self.windows[index + 1..]
             .iter()
-            .take_while(|window| window.stack.layer == stack.layer)
-            .any(|window| window.stack.may_cover(stack) && hits(window));
+            .take_while(|(window, _)| window.stack.layer == stack.layer)
+            .any(|(window, _)| window.stack.may_cover(stack) && hits(window));
         (!ambiguous).then_some(index)
     }
 
@@ -216,12 +238,10 @@ impl Overlay {
             return None;
         }
         let output = self
-            .window_outputs
-            .iter()
-            .filter_map(|&out| current.view.visible_pixels(out))
+            .displayed_pixels(current.view)
             .find(|out| out.contains(pointer.position))?;
         let index = self.front_window(current.view, pointer.position)?;
-        let frame = self.windows[index];
+        let (frame, _) = self.windows[index];
         if let Some(hover) = self.centered_hover(index, pointer.monitor) {
             return Some(hover);
         }
@@ -244,30 +264,30 @@ impl Overlay {
             rect: frame.rect,
             button: SnapButton::Exposed {
                 monitor: pointer.monitor,
-                rect: centered_button(part, side, side),
+                rect: centered_button(part, side.max(1)),
             },
         })
     }
     fn occluders(&self, index: usize) -> impl Iterator<Item = PixelRect> {
-        let stack = self.windows[index].stack;
+        let stack = self.windows[index].0.stack;
         self.windows
             .iter()
             .enumerate()
-            .take_while(move |(_, other)| other.stack.layer >= stack.layer)
-            .filter(move |(i, other)| *i != index && other.stack.may_cover(stack))
-            .map(|(_, other)| other.rect)
+            .take_while(move |(_, (other, _))| other.stack.layer >= stack.layer)
+            .filter(move |(i, (other, _))| *i != index && other.stack.may_cover(stack))
+            .map(|(_, (other, _))| other.rect)
     }
 
     fn centered_hover(&self, index: usize, active: usize) -> Option<WindowHover> {
-        let frame = self.windows[index];
-        let middle = center(frame.rect);
-        if !self
-            .window_outputs
-            .iter()
-            .any(|r| r.contains(middle.into()))
-        {
+        let (frame, middle) = self.windows[index];
+        if !frame.rect.contains(middle.into()) {
             return None;
         }
+        let output = self
+            .window_outputs
+            .iter()
+            .find(|r| r.contains(middle.into()))?;
+        let visible_frame = frame.rect.intersection(*output)?;
         // Prefer the active view when two outputs mirror the same capture pixels.
         let owners =
             std::iter::once(active).chain((0..self.monitors.len()).filter(|&i| i != active));
@@ -276,7 +296,24 @@ impl Overlay {
             if !view.source.contains(middle.into()) {
                 continue;
             }
-            let at = view.window_point(middle).into();
+            let Some(shown) = view.visible_pixels(visible_frame) else {
+                continue;
+            };
+            // At a downscaled edge the rounded center can land one pixel past
+            // the display. Use the nearest displayed pixel of this frame.
+            let projected = view.window_point(middle);
+            let x = projected
+                .x
+                .clamp(shown.left().into(), i64::from(shown.right()) - 1)
+                as u32;
+            let y = projected
+                .y
+                .clamp(shown.top().into(), i64::from(shown.bottom()) - 1)
+                as u32;
+            let at = Point {
+                x: x.into(),
+                y: y.into(),
+            };
             // The resting toolbar follows the pointer onto the button's monitor.
             if self.front_window(view, at) != Some(index)
                 || self
@@ -295,18 +332,31 @@ impl Overlay {
                 let y = clear_span(middle.y, r.top(), r.bottom()) * view.scale_y;
                 size.min(x.max(y))
             });
-            let button = centered_button(
-                frame.rect,
-                (size / view.scale_x).round() as u32,
-                (size / view.scale_y).round() as u32,
-            );
+            let width = ((size / view.scale_x).round() as i64).max(1);
+            let height = ((size / view.scale_y).round() as i64).max(1);
+            let start = PixelPoint {
+                x: middle.x - width / 2,
+                y: middle.y - height / 2,
+            };
+            let end = PixelPoint {
+                x: start.x + width,
+                y: start.y + height,
+            };
             let hover = WindowHover {
                 rect: frame.rect,
-                button: SnapButton::Centered(button),
+                button: SnapButton::Centered { start, end },
             };
             if hover.hit(owner, view, at) {
                 return Some(hover);
             }
+            // An exposed sliver can project to just this one clickable pixel.
+            return Some(WindowHover {
+                rect: frame.rect,
+                button: SnapButton::Exposed {
+                    monitor: owner,
+                    rect: PixelRect::new(x, y, x + 1, y + 1).unwrap(),
+                },
+            });
         }
 
         None
@@ -337,6 +387,36 @@ mod tests {
 
     fn canvas() -> Overlay {
         Overlay::new(View::fit((240, 240), (240, 240)).unwrap(), ScaleFactor::ONE)
+    }
+
+    #[test]
+    fn clipped_crop_keeps_the_original_center_when_it_can_be_clicked() {
+        let frame = WindowFrame {
+            rect: rect(0, 40, 160, 160),
+            stack: 0.into(),
+        };
+        let view = View::fit((240, 240), (120, 120)).unwrap();
+        // -80..160 has its center at 40. An off-screen center instead puts
+        // the button in the exposed part, whose center is at 80.
+        for (original, target) in [(40, 20), (-10, 40), (0, 0)] {
+            let mut overlay =
+                Overlay::new(view, ScaleFactor::ONE).with_accept_on_select(Some(Action::Copy));
+            overlay.set_windows_with_centers(
+                vec![(
+                    frame,
+                    PixelPoint {
+                        x: original,
+                        y: 100,
+                    },
+                )],
+                vec![],
+            );
+            overlay.pointer_moved(at(target, 50));
+            assert_eq!(overlay.cursor(), Cursor::Arrow);
+            overlay.press();
+            assert_eq!(overlay.release().1, Some(Action::Copy));
+            assert_eq!(overlay.crop(), Some(frame.rect));
+        }
     }
 
     #[test]

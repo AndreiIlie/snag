@@ -62,7 +62,7 @@ pub struct Overlay {
     pointer: Option<Pointer>,
     drag: Option<(usize, PixelPoint, Drag)>,
     pressed_button: Option<(usize, Control)>,
-    windows: Vec<WindowFrame>,
+    windows: Vec<(WindowFrame, PixelPoint)>,
     window_outputs: Vec<PixelRect>,
     pub(crate) hover: Option<WindowHover>,
     tool: Option<Tool>,

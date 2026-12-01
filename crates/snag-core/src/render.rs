@@ -117,9 +117,9 @@ pub fn render_overlay_for(
     let snap = overlay.hover.and_then(|hover| {
         let rect = view.visible_pixels(hover.rect)?;
         draw_outline(&mut frame, view, hover.rect, rect, scale);
-        hover.button_edges(monitor, view)
+        Some((hover.button_edges(monitor, view)?, rect))
     });
-    buttons::draw(&mut frame, overlay.toolbar_at(monitor), snap, overlay);
+    buttons::draw(&mut frame, overlay, monitor, snap);
     Ok(())
 }
 
@@ -250,6 +250,42 @@ fn fill_clipped(
 mod tests {
     use super::*;
     use crate::{geometry::Point, image::RgbaImage};
+
+    #[test]
+    fn overview_clips_a_centered_button_at_the_display_edge() {
+        use crate::{
+            overlay::{Cursor, WindowFrame},
+            toolbar::Action,
+        };
+        let size = (160, 100);
+        let view = View::fit(size, (80, 50)).unwrap();
+        let mut overlay =
+            Overlay::new(view, ScaleFactor::ONE).with_accept_on_select(Some(Action::Copy));
+        let frame = WindowFrame {
+            rect: PixelRect::new(26, 34, 120, 94).unwrap(),
+            stack: 0.into(),
+        };
+        overlay.set_windows(
+            vec![frame],
+            vec![
+                PixelRect::new(0, 0, 80, 100).unwrap(),
+                PixelRect::new(80, 0, 160, 50).unwrap(),
+            ],
+        );
+        let image = RgbaImage::new(size.0, size.1, [200, 200, 200, 255].repeat(160 * 100)).unwrap();
+        let mut backdrop = Backdrop::new(&image);
+        let mut buffer = vec![0; 80 * 50 * 4];
+        render_overlay(&mut backdrop, &overlay, &mut buffer).unwrap();
+        let pixel = |buffer: &[u8], x: usize| buffer.as_chunks::<4>().0[32 * 80 + x];
+        let background = pixel(&buffer, 42);
+        overlay.pointer_moved(Point { x: 36., y: 32. });
+        assert_eq!(overlay.cursor(), Cursor::Arrow);
+        render_overlay(&mut backdrop, &overlay, &mut buffer).unwrap();
+        assert_ne!(pixel(&buffer, 38), background);
+        assert_eq!(pixel(&buffer, 42), background);
+        overlay.pointer_moved(Point { x: 42., y: 32. });
+        assert_eq!(overlay.cursor(), Cursor::Crosshair);
+    }
 
     #[test]
     fn hovered_frame_and_button_span_a_scaled_seam_without_an_internal_border() {

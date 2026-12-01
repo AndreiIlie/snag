@@ -1,5 +1,6 @@
 use crate::{
     annotation::Tool,
+    geometry::PixelRect,
     overlay::Overlay,
     toolbar::{Action, Button, Toolbar},
 };
@@ -8,6 +9,61 @@ use tiny_skia::{
 };
 
 pub(super) fn draw(
+    frame: &mut PixmapMut<'_>,
+    overlay: &Overlay,
+    monitor: usize,
+    snap: Option<([i64; 4], PixelRect)>,
+) {
+    let bar = overlay.toolbar_at(monitor);
+    let Some((edges @ [l, t, r, b], window)) = snap else {
+        return draw_icons(frame, bar, None, overlay);
+    };
+    let view = overlay.view_at(monitor);
+    let (width, height) = (i64::from(frame.width()), i64::from(frame.height()));
+    let Some(area) = PixelRect::new(
+        l.clamp(0, width) as u32,
+        t.clamp(0, height) as u32,
+        r.clamp(0, width) as u32,
+        b.clamp(0, height) as u32,
+    ) else {
+        return draw_icons(frame, bar, None, overlay);
+    };
+    let visible = || {
+        overlay
+            .displayed_pixels(view)
+            .filter_map(|out| area.intersection(out)?.intersection(window))
+    };
+    if visible().any(|part| part == area) {
+        return draw_icons(frame, bar, Some(edges), overlay);
+    }
+
+    // Keep the icon centered when part falls in a gap or outside the frame.
+    // Copy only the displayed spans of the button-sized tile.
+    let x = area.left();
+    let y = area.top();
+    let rect =
+        tiny_skia::IntRect::from_xywh(x as i32, y as i32, area.width(), area.height()).unwrap();
+    let mut tile = frame.as_ref().clone_rect(rect).unwrap();
+    let [x0, y0] = [i64::from(x), i64::from(y)];
+    draw_icons(
+        &mut tile.as_mut(),
+        None,
+        Some([l - x0, t - y0, r - x0, b - y0]),
+        overlay,
+    );
+    let stride = frame.width() as usize;
+    for part in visible() {
+        let count = part.width() as usize;
+        for row in part.top()..part.bottom() {
+            let from = (row - y) as usize * area.width() as usize + (part.left() - x) as usize;
+            let to = row as usize * stride + part.left() as usize;
+            frame.pixels_mut()[to..to + count].copy_from_slice(&tile.pixels()[from..from + count]);
+        }
+    }
+    draw_icons(frame, bar, None, overlay);
+}
+
+fn draw_icons(
     frame: &mut PixmapMut<'_>,
     bar: Option<Toolbar>,
     snap: Option<[i64; 4]>,
