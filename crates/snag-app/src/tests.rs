@@ -444,12 +444,12 @@ impl OverlayWindow for SelectRegion {
         accept_on_select: Option<Action>,
     ) -> Result<Choice, Box<dyn std::error::Error>> {
         let capture = (shot.image.width(), shot.image.height());
-        let view = View::fit(capture, (4, 2)).unwrap();
+        let view = View::fit(capture, (160, 80)).unwrap();
         let mut overlay =
             Overlay::new(view, ScaleFactor::ONE).with_accept_on_select(accept_on_select);
         overlay.pointer_moved(Point { x: 0., y: 0. });
         overlay.press();
-        overlay.pointer_moved(Point { x: 2., y: 1. });
+        overlay.pointer_moved(Point { x: 80., y: 79. });
         let (_, action) = if self.cancel {
             overlay.key(Key::Escape)
         } else {

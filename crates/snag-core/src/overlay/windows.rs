@@ -282,9 +282,7 @@ impl Overlay {
 
     pub(crate) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
         let MonitorView { view, scale } = self.monitors[monitor];
-        self.accept_on_select
-            .is_none()
-            .then(|| Toolbar::place_resting(view.window, scale, self.monitors.len() > 1))?
+        Toolbar::place_resting(view.window, scale, self.monitors.len() > 1)
     }
 
     fn front_window(&self, view: View, at: Point) -> Option<usize> {
@@ -526,13 +524,14 @@ mod tests {
     }
 
     #[test]
-    fn gap_button_centers_in_the_full_exposed_strip_and_selects_the_tile() {
+    fn gap_button_centers_in_the_exposed_strip_and_selects_the_tile() {
         use crate::monitor::CaptureTransform;
         let size = (800, 400);
         let outputs = [rect(0, 0, 400, 400), rect(400, 0, 800, 400)];
         let tile = outputs[1];
         for (origin, steps, pointer, target) in [
-            (at(550, 0), (1, 0), at(20, 200), at(75, 200)),
+            // The resting buttons bound the vertical strip at y = 344.
+            (at(550, 0), (1, 0), at(20, 200), at(75, 172)),
             (at(400, 150), (0, 1), at(200, 20), at(200, 75)),
         ] {
             let monitors =

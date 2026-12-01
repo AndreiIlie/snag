@@ -123,7 +123,7 @@ impl Overlay {
         }
     }
 
-    /// Hide the toolbar and emit the given action when a nonempty crop is released.
+    /// Keep the resting bar and emit the given action as soon as a crop is selected.
     pub fn with_accept_on_select(mut self, action: Option<Action>) -> Self {
         self.accept_on_select = action;
         self.refresh_hover();
@@ -200,14 +200,17 @@ impl Overlay {
     /// The toolbar is drawn on one monitor: the active one when it shows part of the
     /// region, else the one showing the region's bottom-right corner.
     pub fn toolbar_at(&self, monitor: usize) -> Option<Toolbar> {
-        if self.accept_on_select.is_some() || self.drag.is_some() {
+        if self.drag.is_some() {
+            return None;
+        }
+        let Some(region) = self.crop() else {
+            return (monitor == self.active).then(|| self.rest_bar(monitor))?;
+        };
+        if self.accept_on_select.is_some() {
             return None;
         }
         let MonitorView { view, scale } = self.monitors[monitor];
         let multi_monitor = self.monitors.len() > 1;
-        let Some(region) = self.crop() else {
-            return (monitor == self.active).then(|| self.rest_bar(monitor))?;
-        };
         let shows = |m: &MonitorView, rect: PixelRect| m.view.source.intersection(rect).is_some();
         let corner = PixelRect::new(
             region.right() - 1,
@@ -476,7 +479,7 @@ impl Overlay {
             Some(Drag::New(previous)) if self.accept_on_select.is_some() => {
                 let has_crop = self.selection.is_some() && self.selection != previous;
                 return (
-                    self.refresh_hover(),
+                    self.refresh_hover() || self.selection.is_none(),
                     self.accept_on_select.filter(|_| has_crop),
                 );
             }
@@ -705,11 +708,20 @@ mod tests {
     }
 
     #[test]
-    fn accept_on_select_releases_a_crop_across_monitors_without_showing_a_toolbar() {
+    fn accept_on_select_releases_a_crop_across_monitors_without_annotation_tools() {
         let mut overlay = two_monitors().with_accept_on_select(Some(Action::Copy));
-        assert!(overlay.toolbar_at(0).is_none());
+        assert_eq!(
+            buttons(&overlay, 0),
+            [
+                Button::CaptureMonitor,
+                Button::CaptureAll,
+                Button::Close(Action::Cancel),
+            ]
+        );
+        assert!(overlay.toolbar_at(1).is_none());
         overlay.pointer_moved_at(0, at(500, 100));
         overlay.press();
+        assert!(overlay.toolbar_at(0).is_none());
         overlay.pointer_moved_at(1, at(500, 300));
         overlay.lose_focus(0);
         overlay.focus_monitor(1);
@@ -719,19 +731,25 @@ mod tests {
     }
 
     #[test]
-    fn accept_on_select_ignores_empty_and_interrupted_drags() {
+    fn accept_on_select_restores_the_bar_after_empty_and_interrupted_drags() {
         let mut overlay = canvas().with_accept_on_select(Some(Action::Save));
+        assert_eq!(
+            buttons(&overlay, 0),
+            [Button::CaptureAll, Button::Close(Action::Cancel)]
+        );
+        let resting = overlay.toolbar();
         let start = at(100, 100);
         let end = at(300, 200);
         for points in [&[][..], &[at(300, 100)], &[end, start]] {
             overlay.pointer_moved(start);
-            overlay.press();
+            assert!(overlay.press());
+            assert!(overlay.toolbar().is_none());
             for &point in points {
                 overlay.pointer_moved(point);
             }
-            assert_eq!(overlay.release().1, None);
+            assert_eq!(overlay.release(), (true, None));
             assert_eq!(overlay.crop(), None);
-            assert!(overlay.toolbar().is_none());
+            assert_eq!(overlay.toolbar(), resting);
         }
 
         overlay.pointer_moved(start);
@@ -742,6 +760,12 @@ mod tests {
         assert_eq!(overlay.release().1, None);
         assert_eq!(overlay.crop(), None);
         drag(&mut overlay, end, end);
+        assert_eq!(overlay.crop(), None);
+        assert_eq!(overlay.toolbar(), resting);
+        assert_eq!(
+            click(&mut overlay, 0, Button::Close(Action::Cancel)),
+            (false, Some(Action::Cancel))
+        );
         assert_eq!(overlay.crop(), None);
     }
 
@@ -938,10 +962,12 @@ mod tests {
             ),
             (Button::CaptureAll, Key::CaptureAll, rect(0, 0, 3000, 1000)),
         ] {
-            let mut overlay = two_monitors();
-            overlay.pointer_moved_at(1, at(100, 100));
-            assert_eq!(click(&mut overlay, 1, pressed), (false, Some(Action::Copy)));
-            assert_eq!(overlay.crop(), Some(expected));
+            for action in [None, Some(Action::Save)] {
+                let mut overlay = two_monitors().with_accept_on_select(action);
+                overlay.pointer_moved_at(1, at(100, 100));
+                assert_eq!(click(&mut overlay, 1, pressed), (false, Some(Action::Copy)));
+                assert_eq!(overlay.crop(), Some(expected));
+            }
 
             // A smaller region and its full toolbar do not narrow the capture.
             let mut overlay = two_monitors();

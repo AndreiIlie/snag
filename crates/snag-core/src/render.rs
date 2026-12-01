@@ -362,10 +362,10 @@ mod tests {
     fn hovered_frame_and_button_span_a_scaled_seam_without_an_internal_border() {
         use crate::overlay::WindowFrame;
         use crate::toolbar::Action;
-        let capture = (300, 160);
+        let capture = (300, 200);
         let views = [
-            (PixelRect::new(0, 0, 100, 160).unwrap(), (100, 160)),
-            (PixelRect::new(100, 0, 300, 160).unwrap(), (100, 80)),
+            (PixelRect::new(0, 0, 100, 200).unwrap(), (100, 200)),
+            (PixelRect::new(100, 0, 300, 200).unwrap(), (100, 100)),
         ];
         let mut overlay = Overlay::new_monitors(
             views
@@ -388,7 +388,7 @@ mod tests {
             vec![],
         );
         overlay.pointer_moved_at(0, Point { x: 22., y: 35. });
-        let image = RgbaImage::new(300, 160, [200, 200, 200, 255].repeat(300 * 160)).unwrap();
+        let image = RgbaImage::new(300, 200, [200, 200, 200, 255].repeat(300 * 200)).unwrap();
         let mut backdrop = Backdrop::new(&image);
         for (monitor, (_, (width, height))) in views.into_iter().enumerate() {
             let mut frame = vec![0; (width * height * 4) as usize];
