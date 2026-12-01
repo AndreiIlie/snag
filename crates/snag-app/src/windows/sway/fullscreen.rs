@@ -147,7 +147,11 @@ impl<'tree> Fullscreen<'tree> {
         !self.global && !self.active.contains_key(&workspace)
     }
 
-    pub(super) fn has_local_fullscreen(&self, workspace: usize) -> bool {
-        !self.global && self.active.contains_key(&workspace)
+    pub(super) fn drawn_mode(&self, workspace: usize) -> Option<u8> {
+        if self.global {
+            Some(2)
+        } else {
+            self.active.contains_key(&workspace).then_some(1)
+        }
     }
 }

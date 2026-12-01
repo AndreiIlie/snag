@@ -32,7 +32,7 @@ fn read_from(path: &Path, deadline: Instant) -> Option<Vec<NativeFrame>> {
         query::<Vec<Seat>>(path, GET_SEATS, seat_deadline)
             .is_some_and(|seats| matches!(seats.as_slice(), [seat] if seat.name == "seat0"))
     });
-    frames(tree, &|| *single_seat, deadline)
+    frames(tree, &|| *single_seat)
 }
 
 fn query<T: DeserializeOwned>(path: &Path, command: u32, deadline: Instant) -> Option<T> {
@@ -140,6 +140,44 @@ impl Node {
         }
     }
 
+    // Every positive decoration height in GET_TREE measures the same current
+    // compositor title height, including decorations on other workspaces.
+    fn reported_title_height(&self) -> Option<u32> {
+        self.deco_rect
+            .as_ref()
+            .map(|r| r.height)
+            .filter(|&h| h > 0)
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .chain(&self.floating_nodes)
+                    .find_map(Self::reported_title_height)
+            })
+    }
+
+    // With no positive decoration anywhere, the rectangles are the pending
+    // boxes themselves. In a freshly arranged lone tab or stack the split
+    // child is inset by exactly one title at the top and flush at the bottom.
+    fn arranged_title_height(&self) -> Option<u32> {
+        if self.is_tab_group()
+            && let [split] = self.nodes.as_slice()
+            && split.visible.is_none()
+            && let (Some(parent), Some(child)) = (&self.rect, &split.rect)
+            && child.x == parent.x
+            && child.width == parent.width
+            && child.width > 0
+            && child.height > 0
+            && parent.height > child.height
+            && i64::from(child.y) - i64::from(parent.y) == i64::from(parent.height - child.height)
+        {
+            return Some((parent.height - child.height) as u32);
+        }
+        self.nodes
+            .iter()
+            .chain(&self.floating_nodes)
+            .find_map(Self::arranged_title_height)
+    }
+
     fn has_visible_view(&self) -> bool {
         self.visible == Some(true) || self.nodes.iter().any(Node::has_visible_view)
     }
@@ -196,12 +234,20 @@ impl Node {
                     None if floating
                         && self.kind == "workspace"
                         && child.fullscreen_mode == 0
-                        && fullscreen.has_local_fullscreen(workspace) =>
+                        && fullscreen.drawn_mode(workspace) == Some(1) =>
                     {
-                        scene.fullscreen_in_float(child, !self.is_tab_group())?;
+                        scene.detached_fullscreen(child, 1, !self.is_tab_group())?;
                         scene.layout(child, child.frame(stack, bars)?, true)?;
                     }
-                    None if child.rect.is_some() && !scene::painted(child.frame(stack, bars)?) => {}
+                    None if child.rect.is_some() && !scene::painted(child.frame(stack, bars)?) => {
+                        if let Some(mode) = fullscreen.drawn_mode(workspace) {
+                            scene.detached_fullscreen(
+                                child,
+                                mode,
+                                workspace_gap && !self.is_tab_group(),
+                            )?;
+                        }
+                    }
                     None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
                         return None;
                     }
@@ -220,16 +266,26 @@ impl Node {
     }
 }
 
-fn frames(
-    root: Node,
-    single_seat: &dyn Fn() -> bool,
-    deadline: Instant,
-) -> Option<Vec<NativeFrame>> {
+fn frames(root: Node, single_seat: &dyn Fn() -> bool) -> Option<Vec<NativeFrame>> {
     if root.kind != "root" {
         return None;
     }
-    let mut scene = Scene::new(&root, single_seat, deadline);
     let fullscreen = Fullscreen::from_tree(&root);
+    let title_height = root.reported_title_height().or_else(|| {
+        root.workspaces()
+            .enumerate()
+            .find_map(|(index, (output, ws))| {
+                if output.current_workspace.as_ref()? != ws.name.as_ref()? {
+                    return None;
+                }
+                match fullscreen.drawn_mode(index) {
+                    None => ws.arranged_title_height(),
+                    Some(1) => ws.fullscreen_descendant(1)?.arranged_title_height(),
+                    _ => None,
+                }
+            })
+    });
+    let mut scene = Scene::new(single_seat, title_height);
     for (index, (_, workspace)) in root.workspaces().enumerate() {
         workspace.children(0.into(), index, &fullscreen, 0, true, &mut scene)?;
     }
@@ -242,11 +298,7 @@ mod tests {
     use serde_json::{Value, json};
 
     fn read_tree(reply: impl Read) -> Option<Vec<NativeFrame>> {
-        frames(read_reply(reply, GET_TREE)?, &|| false, test_deadline())
-    }
-
-    fn test_deadline() -> Instant {
-        Instant::now() + std::time::Duration::from_secs(2)
+        frames(read_reply(reply, GET_TREE)?, &|| false)
     }
 
     fn packet(tree: Value) -> Vec<u8> {
@@ -797,7 +849,7 @@ mod tests {
             workspace["floating_nodes"][0]["rect"]["width"] = json!(650);
             for known in [false, true] {
                 let tree = read_reply(&packet(tree.clone())[..], GET_TREE).unwrap();
-                let frames = frames(tree, &|| known, test_deadline()).unwrap();
+                let frames = frames(tree, &|| known).unwrap();
                 assert_eq!(
                     select(frames.clone(), 200, 200, false),
                     PixelRect::new(0, 0, 400, 400)
@@ -816,6 +868,138 @@ mod tests {
                 assert_eq!(select(frames, 700, 200, !known), crop);
             }
         }
+    }
+
+    #[test]
+    fn fullscreen_survives_a_collapsed_workspace_layout_wrapper() {
+        use snag_core::geometry::PixelRect;
+        let mut tree = floating_split_tree();
+        let wrapper = |child: Value| {
+            json!({"type":"con","layout":"splitv",
+            "rect":{"x":0,"y":0,"width":0,"height":0},"deco_rect":{"height":0},"nodes":[child]})
+        };
+        let left = &mut tree["nodes"][0]["nodes"][0];
+        left["floating_nodes"] = json!([]);
+        left["nodes"][0] = wrapper(left["nodes"][0].take());
+        let right = &mut tree["nodes"][1]["nodes"][0]["nodes"];
+        let stale_child = right[0].clone();
+        right.as_array_mut().unwrap().push(wrapper(stale_child));
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            select(frames.clone(), 200, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
+        );
+    }
+
+    #[test]
+    fn lone_tab_or_stack_over_a_split_accounts_for_its_unreported_title() {
+        use snag_core::geometry::PixelRect;
+        for layout in ["tabbed", "stacked"] {
+            for measurement in ["none", "decoration", "arranged split"] {
+                let mut tree = floating_split_tree();
+                let workspace = &mut tree["nodes"][0]["nodes"][0];
+                let fs = workspace["nodes"].as_array_mut().unwrap().pop().unwrap();
+                let mut top = view(270);
+                top["visible"] = json!(false);
+                top["rect"] = json!({"x":270,"y":110,"width":150,"height":110});
+                top["deco_rect"]["height"] = json!(0);
+                let mut bottom = top.clone();
+                bottom["rect"]["y"] = json!(220);
+                bottom["rect"]["height"] = json!(20);
+                // The float retains the old 10-pixel inset. Its fullscreen first
+                // child pushes the vertical split beyond the group's title bar.
+                workspace["floating_nodes"] = json!([{
+                    "type":"floating_con","layout":layout,"focus":[42],
+                    "rect":{"x":100,"y":100,"width":320,"height":140},"deco_rect":{"height":0},
+                    "nodes":[{"type":"con","id":42,"layout":"splith",
+                        "rect":{"x":100,"y":110,"width":320,"height":130},"deco_rect":{"height":0},
+                        "nodes":[fs, {"type":"con","layout":"splitv","deco_rect":{"height":0},
+                            "rect":{"x":270,"y":110,"width":150,"height":130},"nodes":[top,bottom]}]}]}]);
+                let right = &mut tree["nodes"][1]["nodes"][0]["nodes"];
+                right[0]["rect"]["width"] = json!(250);
+                let mut tile = right[0].clone();
+                let title = if measurement == "none" { 0 } else { 20 };
+                tile["rect"] = json!({"x":650,"y":title,"width":150,"height":400-title});
+                if measurement == "arranged split" {
+                    let content = tile["rect"].clone();
+                    tile = json!({"type":"con","layout":layout,"deco_rect":{"height":0},
+                        "rect":{"x":650,"y":0,"width":150,"height":400},
+                        "nodes":[{"type":"con","layout":"splith","rect":content,"deco_rect":{"height":0},"nodes":[tile]}]});
+                } else {
+                    tile["deco_rect"]["height"] = json!(title);
+                }
+                right.as_array_mut().unwrap().push(tile);
+
+                let tree = read_reply(&packet(tree)[..], GET_TREE).unwrap();
+                let frames = frames(tree, &|| true).unwrap();
+                let manual = measurement == "none";
+                let expected = if manual {
+                    PixelRect::new(575, 245, 595, 265)
+                } else {
+                    PixelRect::new(500, 230, 650, 250)
+                };
+                assert_eq!(select(frames.clone(), 575, 245, manual), expected);
+                let top = if measurement == "arranged split" {
+                    20
+                } else {
+                    0
+                };
+                assert_eq!(
+                    select(frames, 725, 200, false),
+                    PixelRect::new(650, top, 800, 400)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_floating_panes_remain_three_after_mapping_two_4k_displays() {
+        use crate::windows::WindowSnapshot;
+        use snag_core::monitor::CaptureTransform;
+        let mut tree = floating_split_tree();
+        let rect = |x, y, width, height| json!({"x":x,"y":y,"width":width,"height":height});
+        tree["rect"] = rect(0, 0, 7680, 2160);
+        for (index, x) in [0, 3840].into_iter().enumerate() {
+            let display = &mut tree["nodes"][index];
+            display["rect"] = rect(x, 0, 3840, 2160);
+            display["nodes"][0]["nodes"][0]["rect"] = display["rect"].clone();
+        }
+        let floats = tree["nodes"][0]["nodes"][0]["floating_nodes"]
+            .as_array_mut()
+            .unwrap();
+        floats.remove(0);
+        let split = &mut floats[0];
+        split["rect"] = rect(3000, 100, 1500, 900);
+        split["nodes"][0]["rect"] = rect(3000, 100, 400, 900);
+        let mut top = split["nodes"][0].clone();
+        top["rect"] = rect(3400, 100, 1100, 200);
+        let mut bottom = top.clone();
+        bottom["rect"] = rect(3400, 300, 1100, 700);
+        split["nodes"][1] = json!({"type":"con","layout":"splitv","rect":rect(3400,100,1100,900),
+            "deco_rect":{"height":0},"nodes":[top,bottom]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames.len(), 5);
+        let panes = &frames[1..4];
+        assert!(panes.iter().all(|p| p.stack == panes[0].stack));
+        assert_eq!(
+            panes
+                .iter()
+                .map(|f| (f.x, f.y, f.width, f.height, f.gap_steps))
+                .collect::<Vec<_>>(),
+            [
+                (3000., 100., 400., 900., (0, 0)),
+                (3400., 100., 1100., 200., (1, 0)),
+                (3400., 300., 1100., 700., (1, 1))
+            ]
+        );
+        let snapshot =
+            WindowSnapshot::from_native(frames, CaptureTransform::root_pixels((7680, 2160)));
+        assert_eq!((snapshot.fixed.len(), snapshot.panes.len()), (3, 2));
     }
 
     #[test]
