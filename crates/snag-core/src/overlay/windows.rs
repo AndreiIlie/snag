@@ -264,7 +264,7 @@ impl Overlay {
             .filter_map(move |&output| view.visible_pixels(output))
     }
 
-    pub(super) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
+    pub(crate) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
         let MonitorView { view, scale } = self.monitors[monitor];
         self.accept_on_select
             .is_none()

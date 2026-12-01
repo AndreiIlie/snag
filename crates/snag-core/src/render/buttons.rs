@@ -33,7 +33,10 @@ pub(super) fn draw(
             .displayed_pixels(view)
             .filter_map(|out| area.intersection(out)?.intersection(window))
     };
+    // Entering this monitor moves the resting toolbar here before the next
+    // repaint. Its hit rectangles must already be clear of snap-button paint.
     let mut toolbar_hits = bar
+        .or_else(|| overlay.rest_bar(monitor))
         .into_iter()
         .flat_map(Toolbar::buttons)
         .filter_map(|(_, hit)| hit.intersection(area))

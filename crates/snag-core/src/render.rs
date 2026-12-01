@@ -287,6 +287,42 @@ mod tests {
     }
 
     #[test]
+    fn inactive_monitor_reserves_the_toolbar_space_for_pointer_entry() {
+        use crate::overlay::WindowFrame;
+        let capture = (240, 480);
+        let views = [0, 240].map(|y| {
+            let slice = PixelRect::new(0, y, 240, y + 240).unwrap();
+            (
+                View::slice(capture, slice, (240, 240)).unwrap(),
+                ScaleFactor::ONE,
+            )
+        });
+        let mut overlay = Overlay::new_monitors(views.into()).unwrap();
+        let rect = PixelRect::new(40, 160, 196, 280).unwrap();
+        overlay.set_windows(
+            vec![WindowFrame {
+                rect,
+                stack: 0.into(),
+            }],
+            vec![],
+        );
+        overlay.pointer_moved_at(1, Point { x: 118., y: 10. });
+        assert!(overlay.toolbar_at(0).is_none());
+
+        let image = RgbaImage::new(240, 480, [200, 200, 200, 255].repeat(240 * 480)).unwrap();
+        let mut buffer = vec![0; 240 * 240 * 4];
+        render_overlay_for(&mut Backdrop::new(&image), &overlay, 0, &mut buffer).unwrap();
+        let pixel = |y: usize| buffer.as_chunks::<4>().0[y * 240 + 118];
+        assert_eq!(pixel(214), [100, 100, 100, 255]); // Copy All on pointer entry
+        assert_ne!(pixel(220), pixel(214)); // reachable window center
+        overlay.pointer_left_at(1);
+        overlay.pointer_moved_at(0, Point { x: 118., y: 220. });
+        overlay.press();
+        assert_eq!(overlay.release().1, None);
+        assert_eq!(overlay.crop(), Some(rect));
+    }
+
+    #[test]
     fn overview_clips_a_centered_button_at_the_display_edge() {
         use crate::{
             overlay::{Cursor, WindowFrame},
