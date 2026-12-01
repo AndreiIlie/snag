@@ -1,5 +1,6 @@
 use crate::cli::{Command, Destination};
 use crate::clock::Clock;
+use rustix::{fs::XattrFlags, io::Errno};
 use snag_core::{
     annotation::Document,
     config::Config,
@@ -11,9 +12,9 @@ use snag_core::{
 use std::{
     error::Error,
     fmt,
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
@@ -183,10 +184,9 @@ pub(crate) fn write_file_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mode = match fs::symlink_metadata(path) {
+    let existing = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            OpenOptions::new().write(true).open(path)?;
-            Some(meta.permissions().mode() & 0o777)
+            Some((OpenOptions::new().write(true).open(path)?, meta))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Ok(_) => return write(&mut File::create(path)?),
@@ -200,12 +200,12 @@ pub(crate) fn write_file_with(
     } else {
         dir
     };
-    let (mut temp, mut file) = create_temp(dir, mode)?;
-    if let Some(mode) = mode {
-        file.set_permissions(Permissions::from_mode(mode))?;
-    }
+    let (mut temp, mut file) = create_temp(dir, existing.is_some())?;
     write(&mut file)?;
     file.sync_all()?;
+    if let Some((existing, meta)) = existing {
+        copy_access(&existing, &meta, &file)?;
+    }
     drop(file);
     fs::rename(&temp.path, path)?;
     temp.keep = true;
@@ -225,12 +225,12 @@ impl Drop for TempFile {
     }
 }
 
-fn create_temp(dir: &Path, mode: Option<u32>) -> io::Result<(TempFile, File)> {
+fn create_temp(dir: &Path, owner_only: bool) -> io::Result<(TempFile, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    if let Some(mode) = mode {
-        options.mode(mode);
+    if owner_only {
+        options.mode(0o600);
     }
     let mut attempts = 0;
     loop {
@@ -242,4 +242,40 @@ fn create_temp(dir: &Path, mode: Option<u32>) -> io::Result<(TempFile, File)> {
             Err(e) => return Err(e),
         }
     }
+}
+
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+/// Gives a staged replacement the replaced file's group, access ACL and mode.
+/// When the group or ACL cannot be copied, it drops the access they governed
+/// instead, so the replacement never grants more than the original did.
+fn copy_access(existing: &File, meta: &Metadata, staged: &File) -> io::Result<()> {
+    let group_matched =
+        staged.metadata()?.gid() == meta.gid() || fchown(staged, None, Some(meta.gid())).is_ok();
+    let mode = meta.mode() & 0o777;
+    let mode = match access_acl(existing) {
+        Ok(None) if group_matched => mode,
+        Ok(None) => mode & 0o707,
+        Ok(Some(acl))
+            if group_matched
+                && rustix::fs::fsetxattr(staged, ACCESS_ACL, &acl, XattrFlags::empty()).is_ok() =>
+        {
+            return Ok(());
+        }
+        _ => mode & 0o700,
+    };
+    staged.set_permissions(Permissions::from_mode(mode))
+}
+
+/// Reads a file's POSIX access ACL: `None` when it has none or its file
+/// system has no ACLs.
+fn access_acl(file: &File) -> rustix::io::Result<Option<Vec<u8>>> {
+    let mut acl = match rustix::fs::fgetxattr_query(file, ACCESS_ACL) {
+        Ok(len) => vec![0; len],
+        Err(Errno::NODATA | Errno::NOTSUP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = rustix::fs::fgetxattr(file, ACCESS_ACL, &mut acl[..])?;
+    acl.truncate(len);
+    Ok(Some(acl))
 }

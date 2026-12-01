@@ -671,11 +671,14 @@ fn failed_save_keeps_the_existing_file_and_removes_the_temp_file() {
     assert_eq!(entries(&dir.0), ["shot.png"]);
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let error = save_png(&path, b"new").unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(fs::read(&path).unwrap(), b"old");
-    assert_eq!(mode(&path), 0o444);
-    assert_eq!(entries(&dir.0), ["shot.png"]);
+    // CAP_DAC_OVERRIDE, as when tests run as root, can write read-only files.
+    if fs::OpenOptions::new().write(true).open(&path).is_err() {
+        let error = save_png(&path, b"new").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(mode(&path), 0o444);
+        assert_eq!(entries(&dir.0), ["shot.png"]);
+    }
 }
 
 #[test]
@@ -686,7 +689,11 @@ fn save_creates_and_replaces_regular_files_keeping_their_permissions() {
     assert_eq!(fs::read(&path).unwrap(), b"new");
     for permissions in [0o600, 0o666] {
         fs::set_permissions(&path, fs::Permissions::from_mode(permissions)).unwrap();
-        save_png(&path, b"replaced").unwrap();
+        write_file_with(&path, |file| {
+            assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+            file.write_all(b"replaced")
+        })
+        .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"replaced");
         assert_eq!(mode(&path), permissions);
     }
@@ -705,4 +712,31 @@ fn save_writes_devices_and_symlink_targets_in_place() {
     assert_eq!(fs::read(&target).unwrap(), b"new");
     assert_eq!(fs::read_link(&link).unwrap(), target);
     assert_eq!(entries(&dir.0), ["link.png", "target.png"]);
+}
+
+#[test]
+fn save_keeps_the_access_acl_of_the_replaced_file() {
+    use rustix::{fs::XattrFlags, io::Errno};
+    const ACCESS_ACL: &str = "system.posix_acl_access";
+    let dir = TempDir::new();
+    let path = dir.0.join("shot.png");
+    fs::write(&path, b"old").unwrap();
+    // user::rw-, group::---, mask::r--, other::---: mode 0o640 without group access.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01u16, 6u16), (0x04, 0), (0x10, 4), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    match rustix::fs::setxattr(&path, ACCESS_ACL, &acl, XattrFlags::empty()) {
+        Err(Errno::NOTSUP) => return,
+        result => result.unwrap(),
+    }
+    assert_eq!(mode(&path), 0o640);
+    save_png(&path, b"new").unwrap();
+    let mut copied = [0; 256];
+    let len = rustix::fs::getxattr(&path, ACCESS_ACL, &mut copied).unwrap();
+    assert_eq!(copied[..len], acl);
+    assert_eq!(mode(&path), 0o640);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
 }
