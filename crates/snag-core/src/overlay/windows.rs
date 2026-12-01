@@ -722,8 +722,9 @@ mod tests {
                 ScaleFactor::ONE,
             )
         });
+        // Only the outline reaches the left monitor.
         let window = WindowFrame {
-            rect: rect(80, 20, 450, 100),
+            rect: rect(250, 20, 450, 100),
             stack: 0.into(),
         };
         let changed = |model: &Overlay, before: Option<RestingState>| {
