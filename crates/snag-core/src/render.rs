@@ -252,6 +252,41 @@ mod tests {
     use crate::{geometry::Point, image::RgbaImage};
 
     #[test]
+    fn snap_button_leaves_toolbar_hit_rectangles_clear() {
+        use crate::overlay::WindowFrame;
+        let size = (240, 240);
+        let view = View::fit(size, size).unwrap();
+        let image = RgbaImage::new(240, 240, [200, 200, 200, 255].repeat(240 * 240)).unwrap();
+        let mut backdrop = Backdrop::new(&image);
+        let window = WindowFrame {
+            rect: PixelRect::new(40, 120, 160, 240).unwrap(),
+            stack: 0.into(),
+        };
+        let gap = vec![
+            PixelRect::new(0, 0, 86, 240).unwrap(),
+            PixelRect::new(92, 0, 240, 240).unwrap(),
+        ];
+        for outputs in [vec![], gap] {
+            let mut overlay = Overlay::new(view, ScaleFactor::ONE);
+            overlay.set_windows(vec![window], outputs);
+            let mut before = vec![0; 240 * 240 * 4];
+            render_overlay(&mut backdrop, &overlay, &mut before).unwrap();
+            overlay.pointer_moved(Point { x: 100., y: 180. });
+            let mut after = vec![0; before.len()];
+            render_overlay(&mut backdrop, &overlay, &mut after).unwrap();
+            let center = 4 * (180 * 240 + 100);
+            assert_ne!(before[center], after[center]);
+            for (_, hit) in overlay.toolbar().unwrap().buttons() {
+                for y in hit.top()..hit.bottom() {
+                    let start = 4 * (y * 240 + hit.left()) as usize;
+                    let end = start + 4 * hit.width() as usize;
+                    assert_eq!(&after[start..end], &before[start..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overview_clips_a_centered_button_at_the_display_edge() {
         use crate::{
             overlay::{Cursor, WindowFrame},

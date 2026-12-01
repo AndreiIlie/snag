@@ -33,7 +33,12 @@ pub(super) fn draw(
             .displayed_pixels(view)
             .filter_map(|out| area.intersection(out)?.intersection(window))
     };
-    if visible().any(|part| part == area) {
+    let mut toolbar_hits = bar
+        .into_iter()
+        .flat_map(Toolbar::buttons)
+        .filter_map(|(_, hit)| hit.intersection(area))
+        .peekable();
+    if toolbar_hits.peek().is_none() && visible().any(|part| part == area) {
         return draw_icons(frame, bar, Some(edges), overlay);
     }
 
@@ -52,13 +57,21 @@ pub(super) fn draw(
         overlay,
     );
     let stride = frame.width() as usize;
-    for part in visible() {
+    let rows = |part: PixelRect| {
         let count = part.width() as usize;
-        for row in part.top()..part.bottom() {
-            let from = (row - y) as usize * area.width() as usize + (part.left() - x) as usize;
-            let to = row as usize * stride + part.left() as usize;
-            frame.pixels_mut()[to..to + count].copy_from_slice(&tile.pixels()[from..from + count]);
-        }
+        (part.top()..part.bottom()).map(move |row| {
+            let local = (row - y) as usize * area.width() as usize + (part.left() - x) as usize;
+            let screen = row as usize * stride + part.left() as usize;
+            (local..local + count, screen..screen + count)
+        })
+    };
+    // The toolbar owns its rectangular hit areas, including the transparent
+    // corners of each rounded button. Keep their original background.
+    for (local, screen) in toolbar_hits.flat_map(rows) {
+        tile.pixels_mut()[local].copy_from_slice(&frame.as_ref().pixels()[screen]);
+    }
+    for (local, screen) in visible().flat_map(rows) {
+        frame.pixels_mut()[screen].copy_from_slice(&tile.pixels()[local]);
     }
     draw_icons(frame, bar, None, overlay);
 }
