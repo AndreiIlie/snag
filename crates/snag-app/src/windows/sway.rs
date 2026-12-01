@@ -7,6 +7,7 @@ use std::{cell::LazyCell, env, io::Read, path::Path, time::Instant};
 
 const GET_TREE: u32 = 4;
 const GET_SEATS: u32 = 101;
+const FULLSCREEN_LAYER: usize = 2;
 // Sway disconnects an IPC client when its write buffer would exceed 4 MB.
 const MAX_REPLY_BYTES: usize = 4_000_000;
 
@@ -147,8 +148,36 @@ impl Node {
         single_seat().then_some(child)
     }
 
-    // The local fullscreen view masks GET_TREE visibility for this whole float.
-    // Its scene node still draws the laid-out children in the float's own order.
+    // In a split Sway advances by the fullscreen child's current size plus an
+    // unreported, nonnegative gap. Later siblings can paint past the split.
+    fn following_sibling_area(
+        &self,
+        bars: usize,
+        through_fullscreen: &[Node],
+        stack: WindowStack,
+    ) -> Option<NativeFrame> {
+        let (fullscreen, preceding) = through_fullscreen.split_last()?;
+        let size = fullscreen.rect.as_ref()?;
+        let mut area = self.frame(stack.possibly_hidden(), bars)?;
+        let (x, y) = if let Some(previous) = preceding.last() {
+            let frame = previous.frame(stack, 1)?;
+            (frame.x + frame.width, frame.y + frame.height)
+        } else {
+            (area.x, area.y)
+        };
+        // The capture transform clips this strip to the visible desktop.
+        if self.layout.as_deref() == Some("splith") {
+            area.x = x + f64::from(size.width);
+            area.width = f64::from(i32::MAX) - area.x;
+        } else {
+            area.y = y + f64::from(size.height);
+            area.height = f64::from(i32::MAX) - area.y;
+        }
+        Some(area)
+    }
+
+    // The scene lays out the float at its own rank, then reparents the workspace
+    // fullscreen node independently of which branch is active in the float.
     fn floating_split_frames(
         &self,
         stack: WindowStack,
@@ -176,9 +205,18 @@ impl Node {
                 (self.nodes.as_slice(), blocker)
             }
         };
-        let bars = self.titlebars(self.nodes.len());
-        for child in children {
-            child.floating_split_frames(stack, bars, single_seat, out)?;
+        let child_bars = self.titlebars(self.nodes.len());
+        for (index, child) in children.iter().enumerate() {
+            if child.fullscreen_mode != 0 {
+                if index + 1 < children.len()
+                    && matches!(self.layout.as_deref(), Some("splith" | "splitv"))
+                {
+                    out.push(self.following_sibling_area(bars, &children[..=index], stack)?);
+                    break;
+                }
+                continue;
+            }
+            child.floating_split_frames(stack, child_bars, single_seat, out)?;
         }
         Some(())
     }
@@ -200,7 +238,7 @@ impl Node {
                     continue;
                 }
                 let stack = if child.fullscreen_mode != 0 {
-                    2.into()
+                    FULLSCREEN_LAYER.into()
                 } else if floating {
                     let Some(stack) = fullscreen.float_stack(child, workspace, index) else {
                         continue;
@@ -217,9 +255,11 @@ impl Node {
                     None if floating
                         && self.kind == "workspace"
                         && child.fullscreen_mode == 0
-                        && fullscreen.has_local_fullscreen(workspace)
-                        && child.fullscreen_descendant(1).is_none() =>
+                        && fullscreen.has_local_fullscreen(workspace) =>
                     {
+                        if let Some(fs) = child.fullscreen_descendant(1) {
+                            fs.floating_split_frames(FULLSCREEN_LAYER.into(), 0, single_seat, out)?;
+                        }
                         child.floating_split_frames(stack, bars, single_seat, out)?;
                     }
                     None => child.children(stack, workspace, fullscreen, single_seat, out)?,
@@ -440,7 +480,7 @@ mod tests {
         overlay.set_windows_with_centers(
             frames
                 .into_iter()
-                .map(|f| f.mapped(transform).unwrap())
+                .filter_map(|f| f.mapped(transform))
                 .collect(),
             vec![
                 PixelRect::new(0, 0, 400, 400).unwrap(),
@@ -603,6 +643,50 @@ mod tests {
         assert_eq!(
             select(frames, 200, 200, false),
             PixelRect::new(0, 0, 400, 400)
+        );
+
+        let mut nested_tree = tree.clone();
+        let workspace = &mut nested_tree["nodes"][0]["nodes"][0];
+        let fullscreen = workspace["nodes"].as_array_mut().unwrap().pop().unwrap();
+        workspace["floating_nodes"][1]["nodes"][1] = fullscreen.clone();
+        let frames = read_tree(&packet(nested_tree.clone())[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 450, 200, false),
+            PixelRect::new(50, 100, 500, 300)
+        );
+        assert_eq!(
+            select(frames, 200, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+
+        // Fullscreening the first child replaces its former split width. The
+        // next child's painted frame can extend beyond the entire reported split.
+        let split = &mut nested_tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+        split["nodes"][1] = split["nodes"][0].clone();
+        split["nodes"][1]["rect"]["x"] = json!(250);
+        split["nodes"][0] = fullscreen;
+        let frames = read_tree(&packet(nested_tree.clone())[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 750, 200, true),
+            PixelRect::new(750, 200, 770, 220)
+        );
+        assert_eq!(
+            select(frames, 200, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+
+        let split = &mut nested_tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+        split["layout"] = json!("splitv");
+        split["rect"] = json!({"x":250,"y":-180,"width":280,"height":360});
+        split["nodes"][1]["rect"] = json!({"x":250,"y":0,"width":280,"height":180});
+        let frames = read_tree(&packet(nested_tree)[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 480, 275, true),
+            PixelRect::new(480, 275, 500, 295)
+        );
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
         );
 
         tree["nodes"][0]["current_workspace"] = json!("another");
