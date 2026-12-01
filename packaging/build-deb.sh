@@ -34,7 +34,7 @@ install -Dm755 "$target/$host/release/snag" "$pkg/usr/bin/snag"
 install -Dm644 packaging/snag.desktop "$pkg/usr/share/applications/snag.desktop"
 install -Dm644 packaging/snag.svg "$pkg/usr/share/icons/hicolor/scalable/apps/snag.svg"
 uuid=snag-window-bounds@andreiilie.github.io
-for file in extension.js metadata.json; do
+for file in extension.js metadata.json popupShortcuts.js; do
     install -Dm644 "packaging/gnome-shell/$uuid/$file" "$pkg/usr/share/gnome-shell/extensions/$uuid/$file"
 done
 
