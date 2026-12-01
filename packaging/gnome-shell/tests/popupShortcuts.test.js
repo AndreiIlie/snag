@@ -22,8 +22,8 @@ if (!schemas?.lookup(mediaKeys, true)) {
 const [SHIFT, LOCK, CONTROL, MOD1, MOD2, MOD3, MOD4, MOD5] =
     [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80];
 const ActionMode = {
-    NONE: 0, NORMAL: 1, OVERVIEW: 2, LOCK_SCREEN: 4, UNLOCK_SCREEN: 8, LOGIN_SCREEN: 16, POPUP: 128,
-    ALL: -1,
+    NONE: 0, NORMAL: 1, OVERVIEW: 2, LOCK_SCREEN: 4, UNLOCK_SCREEN: 8, LOGIN_SCREEN: 16,
+    SYSTEM_MODAL: 32, POPUP: 128, ALL: -1,
 };
 const launcher = ActionMode.NORMAL | ActionMode.OVERVIEW;
 const power =
@@ -186,10 +186,16 @@ class FakeBus {
     }
 }
 
-class FakeMenu {
+/** Shell's PopupMenuBase, which both PopupMenu and the Quick Settings submenus extend. */
+class FakeMenuBase {
     constructor() {
         this.actor = {_delegate: this};
         this.closed = 0;
+    }
+
+    close() {
+        this.closed++;
+        this.session.close(this.actor);
     }
 }
 
@@ -246,11 +252,12 @@ class Session {
                 remove_filter: id => this.filters.delete(id),
             },
         };
-        this.FakeMenu = class extends FakeMenu {
-            close() {
-                this.closed++;
-                session.close(this.actor);
-            }
+        this.FakeMenu = class extends FakeMenuBase {
+            session = session;
+        };
+        // A Quick Settings submenu, which is no PopupMenu.
+        this.FakeSubmenu = class extends FakeMenuBase {
+            session = session;
         };
         this.FakeFolder = class extends FakeFolder {
             popdown() {
@@ -319,12 +326,19 @@ class Session {
             Shell: {ActionMode, WM: FakeWM},
             Main: this.Main,
             global: {display: this.display, window_manager: this.wm},
-            PopupMenu: this.FakeMenu,
+            PopupMenuBase: FakeMenuBase,
             AppFolderDialog: this.FakeFolder,
             bus: this.bus,
             settingsBackend: this.backend,
         });
         return this;
+    }
+
+    /** A grab in another mode, such as the Overview's or a system dialog's. */
+    grab(mode) {
+        const {Main} = this;
+        Main.modalActorFocusStack.push({actor: {}, grab: {}, actionMode: Main.actionMode});
+        Main.actionMode = mode;
     }
 
     open(actor) {
@@ -345,6 +359,9 @@ class Session {
         if (index === stack.length - 1)
             this.Main.actionMode = stack[index].actionMode;
         stack.splice(index, 1);
+        // Shell returns to the normal mode once no grab is left.
+        if (!stack.length)
+            this.Main.actionMode = ActionMode.NORMAL;
     }
 
     _event(type, keycode, state, flags = 0) {
@@ -844,6 +861,125 @@ test('a replacement popup keeps its input', () => {
     assertEqual([below.closed, above.closed, nested.activated.length], [0, 0, 0], 'popup on top');
 });
 
+test('a submenu over its parent menu closes with it for the overlay', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    const parent = session.openMenu();
+    const submenu = session.open(new session.FakeSubmenu().actor)._delegate;
+    assertEqual(session.press('s', SHIFT | MOD4), 'stopped', 'press in the submenu');
+    session.bus.launched(daemonOwner, 130);
+    const overlay = session.map(130);
+    assertEqual([submenu.closed, parent.closed, session.activated], [1, 1, [overlay]],
+        'both closed');
+    const {modalActorFocusStack, actionMode} = session.Main;
+    assertEqual([modalActorFocusStack.length, actionMode], [0, ActionMode.NORMAL],
+        'input released');
+});
+
+test('a menu over an app folder closes with the folder for the overlay', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    session.grab(ActionMode.OVERVIEW);
+    const folder = session.open(new session.FakeFolder());
+    const menu = session.openMenu();
+    assertEqual(session.press('s', SHIFT | MOD4), 'stopped', 'press in the menu');
+    session.bus.launched(daemonOwner, 140);
+    session.map(140);
+    assertEqual([menu.closed, folder.poppedDown, session.activated.length], [1, 1, 1],
+        'both closed');
+    const {modalActorFocusStack, actionMode} = session.Main;
+    assertEqual([modalActorFocusStack.length, actionMode], [1, ActionMode.OVERVIEW],
+        'input back with the Overview');
+});
+
+test('popups opened while Shell starts up close for the overlay', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    // Shell has no mode until startup completes, and the normal one once popups close.
+    session.Main.actionMode = ActionMode.NONE;
+    const parent = session.openMenu();
+    const submenu = session.open(new session.FakeSubmenu().actor)._delegate;
+    assertEqual(session.press('s', SHIFT | MOD4), 'stopped', 'press in the submenu');
+    session.bus.launched(daemonOwner, 180);
+    session.map(180);
+    assertEqual([submenu.closed, parent.closed, session.activated.length], [1, 1, 1],
+        'both closed');
+    assertEqual(session.Main.actionMode, ActionMode.NORMAL, 'normal mode');
+});
+
+test('a menu over a popup the extension cannot dismiss stays with GNOME', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    session.open({});
+    session.openMenu();
+    assertEqual(session.press('s', SHIFT | MOD4), 'propagated', 'press');
+    assertEqual(session.display.activations, [], 'activations');
+});
+
+test('a menu over a system dialog keeps shortcuts GNOME blocks over the dialog', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    const path = session.custom('custom1', '<Shift><Super>x', 'snag', true);
+    const actions = session.startDaemon();
+    session.enable();
+    // A system dialog holds input in its own mode, and a menu opens from it.
+    session.grab(ActionMode.SYSTEM_MODAL);
+    const menu = session.openMenu();
+    assertEqual(session.press('s', SHIFT | MOD4), 'propagated', 'desktop shortcut');
+    session.display.onActivate = () => session.bus.launched(daemonOwner, 160);
+    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'shortcut enabled on the lock screen');
+    assertEqual(activations(session), [actions[path]], 'only the native launch');
+    session.map(160);
+    assertEqual([menu.closed, session.activated.length], [1, 1], 'menu closed');
+    assertEqual(session.Main.modalActorFocusStack.length, 1, 'the dialog keeps its grab');
+});
+
+test('a popup that closes along with the one above it is skipped', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    const folder = session.open(new session.FakeFolder());
+    const parent = session.openMenu();
+    const submenu = session.open(new session.FakeSubmenu().actor)._delegate;
+    // Closing this submenu also closes its parent menu.
+    submenu.close = () => {
+        submenu.closed++;
+        session.close(submenu.actor);
+        session.close(parent.actor);
+    };
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 170);
+    session.map(170);
+    const closed = [submenu.closed, parent.closed, folder.poppedDown];
+    assertEqual(closed, [1, 0, 1], 'each popup closed once');
+    assertEqual(session.Main.modalActorFocusStack.length, 0, 'input released');
+});
+
+test('closing the submenu before the overlay maps leaves its parent open', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    const parent = session.openMenu();
+    const submenu = session.open(new session.FakeSubmenu().actor)._delegate;
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 150);
+    submenu.close();
+    session.map(150);
+    assertEqual([parent.closed, session.activated.length], [0, 0], 'parent untouched');
+    assertEqual(session.Main.modalActorFocusStack.length, 1, 'parent keeps its input');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff dropped');
+});
+
 test('popups the extension cannot dismiss stay with GNOME', () => {
     const session = new Session();
     session.custom('custom0', '<Shift><Super>s');
@@ -851,6 +987,15 @@ test('popups the extension cannot dismiss stay with GNOME', () => {
     session.enable();
     session.open({});
     assertEqual(session.press('s', SHIFT | MOD4), 'propagated', 'unknown popup');
+
+    const other = new Session();
+    other.custom('custom0', '<Shift><Super>s');
+    other.startDaemon();
+    other.enable();
+    const closeless = new other.FakeSubmenu();
+    closeless.close = undefined;
+    other.open(closeless.actor);
+    assertEqual(other.press('s', SHIFT | MOD4), 'propagated', 'a menu without close');
     assertEqual(session.display.activations, [], 'activations');
 });
 

@@ -41,8 +41,8 @@ function runsSnag(command) {
  */
 export class PopupShortcuts {
     /**
-     * @param {object} shell - Clutter, Meta and Shell namespaces, Main, global, the PopupMenu and
-     *   AppFolderDialog classes, the session bus and an optional settings backend
+     * @param {object} shell - Clutter, Meta and Shell namespaces, Main, global, the PopupMenuBase
+     *   and AppFolderDialog classes, the session bus and an optional settings backend
      */
     constructor(shell) {
         this._shell = shell;
@@ -109,22 +109,44 @@ export class PopupShortcuts {
         if (Main.actionMode !== Shell.ActionMode.POPUP || Main.sessionMode.isLocked ||
             event.get_flags() & Clutter.EventFlags.FLAG_REPEATED)
             return null;
-        const record = Main.modalActorFocusStack.at(-1);
-        const dismiss = this._dismisser(record?.actor);
+        const popups = this._popups(modes);
         const action = global.display.get_keybinding_action(keycode, mask);
         const {shellDBusService} = Main;
         const sender = shellDBusService._grabbedAccelerators.get(action);
         const daemonOwner = shellDBusService._senderChecker._allowlistMap.get(daemon);
         const allowed = Main.wm._allowedKeybindings[Meta.external_binding_name_for_action(action)];
-        if (!dismiss || !sender || sender !== daemonOwner || allowed >>> 0 !== modes)
+        if (!popups || !sender || sender !== daemonOwner || allowed >>> 0 !== modes)
             return null;
         const candidates = this._candidates(modes === this._lockScreenModes);
         const owner = this._owner(candidates, keycode, mask);
-        return owner?.snag ? {record, dismiss, sender, action} : null;
+        return owner?.snag ? {popups, sender, action} : null;
+    }
+
+    /**
+     * The popups holding input, from the top of the modal stack down to the one opened outside
+     * popup mode, each with its dismisser. Null when one can't be dismissed or Shell wouldn't
+     * allow the shortcut once they close, such as over a system dialog.
+     */
+    _popups(modes) {
+        const {Main, Shell} = this._shell;
+        const stack = Main.modalActorFocusStack;
+        const popups = [];
+        for (let i = stack.length - 1; i >= 0; i--) {
+            const record = stack[i];
+            const dismiss = this._dismisser(record.actor);
+            if (!dismiss)
+                return null;
+            popups.push({record, dismiss});
+            // Closing them returns to the mode saved below, or to the normal mode once no grab
+            // is left.
+            if (record.actionMode !== Shell.ActionMode.POPUP)
+                return i === 0 || record.actionMode & modes ? popups : null;
+        }
+        return null;
     }
 
     _dismisser(actor) {
-        const {Main, PopupMenu, AppFolderDialog} = this._shell;
+        const {Main, PopupMenuBase, AppFolderDialog} = this._shell;
         if (!actor)
             return null;
         if (actor === Main.screenshotUI)
@@ -132,7 +154,8 @@ export class PopupShortcuts {
         if (actor instanceof AppFolderDialog)
             return () => actor.popdown();
         const menu = actor._delegate;
-        return menu instanceof PopupMenu && menu.actor === actor ? () => menu.close() : null;
+        return menu instanceof PopupMenuBase && menu.actor === actor &&
+            typeof menu.close === 'function' ? () => menu.close() : null;
     }
 
     _settings(schema, path = null) {
@@ -215,12 +238,13 @@ export class PopupShortcuts {
      * Collects the processes the Settings Daemon launches from now on, until one of them maps a
      * Snag overlay or the popup closes. Another press in the same popup keeps collecting.
      */
-    _arm({record, dismiss, sender}) {
+    _arm({popups, sender}) {
         const {bus, global} = this._shell;
+        const [{record}] = popups;
         if (this._pending?.record === record && this._pending.sender === sender)
             return;
         this._clearPending();
-        const pending = this._pending = {record, dismiss, sender, pids: new Set()};
+        const pending = this._pending = {record, popups, sender, pids: new Set()};
         pending.launch = bus.signal_subscribe(sender, 'org.gtk.gio.DesktopAppInfo', 'Launched',
             '/org/gtk/gio/DesktopAppInfo', null, Gio.DBusSignalFlags.NONE,
             (_bus, _sender, _path, _interface, _signal, parameters) =>
@@ -230,17 +254,23 @@ export class PopupShortcuts {
 
     _onMap(actor) {
         const {Main} = this._shell;
-        const {record, dismiss, pids} = this._pending;
+        const {record, popups, pids} = this._pending;
         const window = actor.meta_window;
-        const open = Main.modalActorFocusStack.includes(record);
+        const stack = Main.modalActorFocusStack;
+        const open = stack.includes(record);
         if (open && !(pids.has(window.get_pid()) && this._isOverlay(window)))
             return;
         this._clearPending();
         // Another popup on top keeps its input.
-        if (open && !Main.sessionMode.isLocked && Main.modalActorFocusStack.at(-1) === record) {
-            dismiss();
-            Main.activateWindow(window);
+        if (!open || Main.sessionMode.isLocked || stack.at(-1) !== record)
+            return;
+        // Close every popup that held input at the press, so Shell leaves popup mode. One that
+        // closed along with the popup above it is skipped.
+        for (const {record: popup, dismiss} of popups) {
+            if (stack.at(-1) === popup)
+                dismiss();
         }
+        Main.activateWindow(window);
     }
 
     _isOverlay(window) {
