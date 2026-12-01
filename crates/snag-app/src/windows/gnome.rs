@@ -36,6 +36,7 @@ fn frames(reply: &Message) -> Option<Vec<NativeFrame>> {
         .enumerate()
         .map(|(stack, (x, y, width, height))| {
             (width > 0 && height > 0).then(|| NativeFrame {
+                gap_steps: (0, 0),
                 original_center: None,
                 x: x.into(),
                 y: y.into(),

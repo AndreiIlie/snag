@@ -97,16 +97,17 @@ impl App<'_> {
         let deadline = Instant::now() + windows::LOOKUP_TIMEOUT;
         let layout = monitor_layout(events, self.capture, deadline);
         let same_session = matches!(self.session, Session::Wayland { .. }) == events.is_wayland();
-        let frames = layout
+        let snapshot = layout
             .transform
             .filter(|_| same_session)
-            .map_or_else(Vec::new, |transform| {
+            .map(|transform| {
                 windows::snapshot(self.session, transform, layout.logical_outputs, deadline)
-            });
+            })
+            .unwrap_or_default();
         if layout.monitors.len() <= 1 || self.open_monitors(events, &layout.monitors).is_err() {
             self.open_overview(events, layout.overview_can_capture_monitor)?;
         }
-        self.model.set_windows_with_centers(frames, layout.slices);
+        snapshot.install(&mut self.model, layout.slices);
         Ok(())
     }
 

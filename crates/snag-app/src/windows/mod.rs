@@ -7,9 +7,9 @@ mod x11;
 
 use crate::session::Session;
 use snag_core::{
-    geometry::{PixelPoint, Point},
+    geometry::{PixelPoint, PixelRect, Point},
     monitor::{CaptureTransform, LogicalMonitor},
-    overlay::{WindowFrame, WindowStack},
+    overlay::{GapPane, Overlay, WindowFrame, WindowStack},
 };
 use std::{
     env,
@@ -28,9 +28,46 @@ pub(super) struct NativeFrame {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Horizontal and vertical counts of one shared integer gap before this pane.
+    /// With nonzero counts, x and y describe the pane at gap zero.
+    pub gap_steps: (u32, u32),
     /// Center of the full frame if the provider clipped it to an output.
     pub original_center: Option<Point>,
     pub stack: WindowStack,
+}
+
+#[derive(Default)]
+pub(super) struct WindowSnapshot {
+    fixed: Vec<(WindowFrame, PixelPoint)>,
+    panes: Vec<GapPane>,
+}
+
+impl WindowSnapshot {
+    fn from_native(frames: Vec<NativeFrame>, transform: CaptureTransform) -> Self {
+        let mut snapshot = Self::default();
+        for frame in frames {
+            if frame.gap_steps == (0, 0) {
+                snapshot.fixed.extend(frame.mapped(transform));
+            } else {
+                // A pane outside the capture at gap zero can move into view.
+                snapshot.panes.extend(GapPane::new(
+                    transform,
+                    Point {
+                        x: frame.x,
+                        y: frame.y,
+                    },
+                    (frame.width, frame.height),
+                    frame.gap_steps,
+                    frame.stack,
+                ));
+            }
+        }
+        snapshot
+    }
+
+    pub(super) fn install(self, overlay: &mut Overlay, outputs: Vec<PixelRect>) {
+        overlay.set_windows_with_gaps(self.fixed, self.panes, outputs);
+    }
 }
 
 impl NativeFrame {
@@ -139,22 +176,85 @@ pub(super) fn snapshot(
     transform: CaptureTransform,
     outputs: Vec<LogicalMonitor>,
     deadline: Instant,
-) -> Vec<(WindowFrame, PixelPoint)> {
+) -> WindowSnapshot {
     let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let provider = Provider::for_session(session, &desktop, |key| {
         env::var_os(key).is_some_and(|value| !value.is_empty())
     });
-    provider
+    let frames = provider
         .and_then(|provider| bounded(deadline, move || provider.read(deadline, &outputs)))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|frame| frame.mapped(transform))
-        .collect()
+        .unwrap_or_default();
+    WindowSnapshot::from_native(frames, transform)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snag_core::{
+        geometry::ScaleFactor, monitor::wayland_capture_layout, toolbar::Action, view::View,
+    };
+
+    #[test]
+    fn offscreen_gap_pane_reaches_the_same_pixels_in_monitor_and_overview_views() {
+        let output = |id, x| LogicalMonitor {
+            id,
+            name: None,
+            x,
+            y: -10,
+            width: 100,
+            height: 100,
+            scale: 1.5,
+        };
+        let size = (300, 150);
+        let (transform, outputs) =
+            wayland_capture_layout(&[output(1, -10), output(2, 90)], size).unwrap();
+        let fixed = NativeFrame {
+            x: -10.,
+            y: -10.,
+            width: 200.,
+            height: 100.,
+            gap_steps: (0, 0),
+            original_center: None,
+            stack: 0.into(),
+        };
+        let pane = NativeFrame {
+            x: -11.25,
+            y: -12.25,
+            width: 1.,
+            height: 1.,
+            gap_steps: (2, 1),
+            stack: 1.into(),
+            ..fixed
+        };
+        assert!(
+            transform
+                .rect(pane.x, pane.y, pane.width, pane.height)
+                .is_none()
+        );
+        let snapshot = WindowSnapshot::from_native(vec![fixed, pane], transform);
+        assert_eq!((snapshot.fixed.len(), snapshot.panes.len()), (1, 1));
+        let slices: Vec<_> = outputs.iter().map(|m| m.slice).collect();
+        let views = slices
+            .iter()
+            .map(|&r| (View::slice(size, r, (150, 150)).unwrap(), ScaleFactor::ONE))
+            .collect();
+        let mut overlay = Overlay::new_monitors(views)
+            .unwrap()
+            .with_accept_on_select(Some(Action::Copy));
+        snapshot.install(&mut overlay, slices);
+
+        let hovered = |model: &mut Overlay, monitor, x, y| {
+            model.pointer_moved_at(monitor, Point { x, y });
+            model.pointer_left_at(monitor)
+        };
+        // Gap 51 covers capture pixels [151,153) x [73,75). At the same y,
+        // only that gap can reach the pointer.
+        assert!(!hovered(&mut overlay, 1, 1., 73.));
+        assert!(hovered(&mut overlay, 1, 12., 73.));
+        overlay.collapse(View::fit(size, (150, 75)).unwrap(), ScaleFactor::ONE, false);
+        assert!(!hovered(&mut overlay, 0, 76., 37.));
+        assert!(hovered(&mut overlay, 0, 81., 37.));
+    }
 
     #[test]
     fn dispatch_uses_the_capture_session_and_native_wayland_desktop() {

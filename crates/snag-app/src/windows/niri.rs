@@ -191,6 +191,7 @@ impl Viewport<'_> {
         let left = edge(x, self.width, self.monitor.width);
         let top = edge(y, self.height, self.monitor.height);
         (right > left && bottom > top).then(|| NativeFrame {
+            gap_steps: (0, 0),
             original_center: Some(snag_core::geometry::Point {
                 x: f64::from(self.monitor.x) + x + width / 2.,
                 y: f64::from(self.monitor.y) + y + height / 2.,

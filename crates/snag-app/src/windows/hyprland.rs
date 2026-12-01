@@ -137,6 +137,7 @@ fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> 
             stack.into()
         };
         result.push(NativeFrame {
+            gap_steps: (0, 0),
             original_center: None,
             x: client.at[0].into(),
             y: client.at[1].into(),

@@ -121,6 +121,7 @@ impl Node {
         };
         let height = f64::from(r.height) + title;
         Some(NativeFrame {
+            gap_steps: (0, 0),
             original_center: None,
             x: r.x.into(),
             y: f64::from(r.y) - title,
@@ -311,13 +312,8 @@ mod tests {
         let size = (1000, 400);
         let transform = CaptureTransform::root_pixels(size);
         let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
-        overlay.set_windows_with_centers(
-            frames
-                .into_iter()
-                .map(|f| f.mapped(transform).unwrap())
-                .collect(),
-            vec![],
-        );
+        crate::windows::WindowSnapshot::from_native(frames, transform)
+            .install(&mut overlay, vec![]);
         let at = |x| Point { x, y: 60. };
         assert!(!overlay.pointer_moved(at(825.)));
         assert!(overlay.pointer_moved(at(90.)));
@@ -434,11 +430,8 @@ mod tests {
         let size = (800, 400);
         let transform = CaptureTransform::root_pixels(size);
         let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
-        overlay.set_windows_with_centers(
-            frames
-                .into_iter()
-                .filter_map(|f| f.mapped(transform))
-                .collect(),
+        crate::windows::WindowSnapshot::from_native(frames, transform).install(
+            &mut overlay,
             vec![
                 PixelRect::new(0, 0, 400, 400).unwrap(),
                 PixelRect::new(400, 0, 800, 400).unwrap(),

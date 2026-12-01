@@ -205,6 +205,7 @@ fn collect_frames(
         let [left, right, top, bottom] =
             std::array::from_fn(|i| f64::from(client.extents[i]) - f64::from(client.shadow[i]));
         frames.push(NativeFrame {
+            gap_steps: (0, 0),
             original_center: None,
             x: f64::from(client.origin.0) - left,
             y: f64::from(client.origin.1) - top,
