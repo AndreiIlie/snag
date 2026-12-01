@@ -264,6 +264,12 @@ fn copy_access(existing: &File, meta: &Metadata, staged: &File) -> io::Result<()
         }
         _ => mode & 0o700,
     };
+    // A directory's default ACL may have given the staged file an access ACL
+    // whose named entries the new mode's group bits would enable.
+    let mode = match rustix::fs::fremovexattr(staged, ACCESS_ACL) {
+        Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => mode,
+        Err(_) => mode & 0o700,
+    };
     staged.set_permissions(Permissions::from_mode(mode))
 }
 

@@ -1,12 +1,8 @@
 use crate::{
     cli::{Command, Destination},
     clock::Clock,
-<<<<<<< HEAD
-    run::{Choice, OverlayWindow, RunError, SaveDialog, run, save_png, write_file_with},
-=======
     report,
-    run::{Choice, OverlayWindow, RunError, SaveDialog, run},
->>>>>>> origin/main
+    run::{Choice, OverlayWindow, RunError, SaveDialog, run, save_png, write_file_with},
 };
 use snag_core::{
     config::Config,
@@ -726,13 +722,18 @@ fn save_keeps_the_access_acl_of_the_replaced_file() {
     let dir = TempDir::new();
     let path = dir.0.join("shot.png");
     fs::write(&path, b"old").unwrap();
-    // user::rw-, group::---, mask::r--, other::---: mode 0o640 without group access.
-    let mut acl = 2u32.to_le_bytes().to_vec();
-    for (tag, perm) in [(0x01u16, 6u16), (0x04, 0), (0x10, 4), (0x20, 0)] {
-        acl.extend(tag.to_le_bytes());
-        acl.extend(perm.to_le_bytes());
-        acl.extend(u32::MAX.to_le_bytes());
-    }
+    // Permissions of user::, group::, mask:: and other:: entries.
+    let encode = |perms: [u16; 4]| {
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm) in [0x01u16, 0x04, 0x10, 0x20].into_iter().zip(perms) {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(u32::MAX.to_le_bytes());
+        }
+        acl
+    };
+    // Mode 0o640 without group access.
+    let acl = encode([6, 0, 4, 0]);
     match rustix::fs::setxattr(&path, ACCESS_ACL, &acl, XattrFlags::empty()) {
         Err(Errno::NOTSUP) => return,
         result => result.unwrap(),
@@ -744,6 +745,21 @@ fn save_keeps_the_access_acl_of_the_replaced_file() {
     assert_eq!(copied[..len], acl);
     assert_eq!(mode(&path), 0o640);
     assert_eq!(fs::read(&path).unwrap(), b"new");
+
+    let plain = dir.0.join("plain.png");
+    fs::write(&plain, b"old").unwrap();
+    let default = encode([6, 4, 4, 0]);
+    rustix::fs::setxattr(
+        &dir.0,
+        "system.posix_acl_default",
+        &default,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    save_png(&plain, b"new").unwrap();
+    let inherited = rustix::fs::getxattr(&plain, ACCESS_ACL, &mut copied);
+    assert_eq!(inherited, Err(Errno::NODATA));
+    assert_eq!(fs::read(&plain).unwrap(), b"new");
 }
 
 #[test]
