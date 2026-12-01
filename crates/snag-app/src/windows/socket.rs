@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_REPLY: usize = 8 * 1024 * 1024;
-
 pub(super) struct Reply {
     stream: UnixStream,
     deadline: Instant,

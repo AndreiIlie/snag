@@ -1,7 +1,4 @@
-use super::{
-    NativeFrame,
-    socket::{MAX_REPLY, Reply},
-};
+use super::{NativeFrame, socket::Reply};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -10,6 +7,8 @@ use std::{
     path::Path,
     time::Instant,
 };
+
+const MAX_REPLY: usize = 8 * 1024 * 1024;
 
 pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
     let path = env::var_os("NIRI_SOCKET")?;

@@ -1,12 +1,9 @@
-use super::{
-    NativeFrame, WindowStack,
-    socket::{MAX_REPLY, Reply},
-};
+use super::{NativeFrame, WindowStack, socket::Reply};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     collections::HashSet,
     env,
-    io::Read,
+    io::BufReader,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -27,15 +24,7 @@ fn read_from(path: &Path, deadline: Instant) -> Option<Vec<NativeFrame>> {
 
 fn query<T: DeserializeOwned>(path: &Path, command: &[u8], deadline: Instant) -> Option<T> {
     let reply = Reply::request(path, command, deadline).ok()?;
-    let mut bytes = Vec::new();
-    reply
-        .take(MAX_REPLY as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_REPLY {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_reader(BufReader::new(reply)).ok()
 }
 
 #[derive(Deserialize)]
@@ -117,14 +106,19 @@ fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> 
     let mut result = Vec::with_capacity(shown.len());
     for (index, (output, client, special)) in shown.into_iter().enumerate() {
         let base = if special { 4 } else { 0 };
+        let mut possibly_hidden = false;
         let pass = if client.pinned && client.floating {
             8
         } else if client.fullscreen != 0 {
             base + 2
         } else if fullscreen.contains(&(client.monitor, special)) {
-            if !client.floating || !client.allowed_over_fullscreen.or(client.visible)? {
+            let over = client.allowed_over_fullscreen.or(client.visible);
+            if !client.floating || over == Some(false) {
                 continue;
             }
+            // Older replies omit both fields. The float might cover this area,
+            // so prevent snapping through it until a known window is in front.
+            possibly_hidden = over.is_none();
             base + 3
         } else {
             base + usize::from(client.floating)
@@ -148,7 +142,11 @@ fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> 
             y: client.at[1].into(),
             width: width.into(),
             height: height.into(),
-            stack,
+            stack: if possibly_hidden {
+                stack.possibly_hidden()
+            } else {
+                stack
+            },
         });
     }
     Some(result)
@@ -159,7 +157,12 @@ mod tests {
     use super::*;
     use crate::tests::TempDir;
     use serde_json::{Value, json};
-    use std::{io::Write, os::unix::net::UnixListener, thread, time::Duration};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixListener,
+        thread,
+        time::Duration,
+    };
 
     fn client(x: i32, workspace: &Value, extra: Value) -> Value {
         let mut value = json!({"at":[x,-30],"size":[200,100],"monitor":1,"workspace":workspace,
@@ -250,6 +253,80 @@ mod tests {
         let found = frames(&monitors, &clients).unwrap();
         assert_eq!(found.len(), 2);
         assert!(found[0].stack > found[1].stack);
+    }
+
+    #[test]
+    fn older_fullscreen_reply_keeps_other_display_selectable() {
+        use snag_core::{
+            geometry::{PixelRect, Point, ScaleFactor},
+            monitor::CaptureTransform,
+            overlay::Overlay,
+            view::View,
+        };
+        let ws = json!({"id":1});
+        let other = json!({"id":2});
+        let monitors = serde_json::from_value::<Vec<Monitor>>(json!([
+            {"id":1,"activeWorkspace":ws,"specialWorkspace":{"id":0}},
+            {"id":2,"activeWorkspace":other,"specialWorkspace":{"id":0}}
+        ]))
+        .unwrap();
+        let clients = serde_json::from_value::<Vec<Client>>(json!([
+            client(0, &ws, json!({"at":[0,0],"size":[400,400],"fullscreen":2})),
+            client(
+                0,
+                &ws,
+                json!({"at":[350,150],"size":[100,100],"floating":true})
+            ),
+            client(
+                0,
+                &other,
+                json!({"at":[500,100],"size":[200,200],"monitor":2})
+            )
+        ]))
+        .unwrap();
+        let size = (800, 400);
+        let transform = CaptureTransform::root_pixels(size);
+        let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
+        let found = frames(&monitors, &clients).unwrap();
+        overlay.set_windows_with_centers(
+            found
+                .into_iter()
+                .map(|f| f.mapped(transform).unwrap())
+                .collect(),
+            vec![],
+        );
+        let at = |x| Point { x, y: 200. };
+        assert!(!overlay.pointer_moved(at(375.)));
+        assert!(!overlay.pointer_moved(at(425.)));
+        assert!(overlay.pointer_moved(at(200.)));
+        assert!(overlay.pointer_moved(at(600.)));
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), PixelRect::new(500, 100, 700, 300));
+    }
+
+    #[test]
+    fn reads_client_geometry_after_a_large_ignored_title() {
+        let dir = TempDir::new();
+        let path = dir.0.join("hypr.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 9];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/clients");
+            let client = client(50, &json!({"id":1}), json!({})).to_string();
+            stream.write_all(br#"[{"title":""#).unwrap();
+            let chunk = [b'x'; 8192];
+            for _ in 0..1024 {
+                stream.write_all(&chunk).unwrap();
+            }
+            write!(stream, "\",{}]", &client[1..]).unwrap();
+        });
+        let result =
+            query::<Vec<Client>>(&path, b"j/clients", Instant::now() + Duration::from_secs(3));
+        server.join().unwrap();
+        assert_eq!(result.unwrap()[0].at, [50, -30]);
     }
 
     #[test]

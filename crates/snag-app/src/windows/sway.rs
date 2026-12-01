@@ -1,11 +1,10 @@
-use super::{
-    NativeFrame, WindowStack,
-    socket::{MAX_REPLY, Reply},
-};
+use super::{NativeFrame, WindowStack, socket::Reply};
 use serde::Deserialize;
 use std::{env, io::Read, path::Path, time::Instant};
 
 const GET_TREE: u32 = 4;
+// Sway disconnects an IPC client when its write buffer would exceed 4 MB.
+const MAX_TREE_BYTES: usize = 4_000_000;
 
 pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
     let path = env::var_os("SWAYSOCK")?;
@@ -22,7 +21,7 @@ fn read_tree(mut reply: impl Read) -> Option<Vec<NativeFrame>> {
         return None;
     }
     let length = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
-    if length > MAX_REPLY {
+    if length > MAX_TREE_BYTES {
         return None;
     }
     let mut body = vec![0; length];
@@ -60,7 +59,19 @@ struct Decoration {
 }
 
 impl Node {
-    fn children(&self, stack: usize, workspace: usize, out: &mut Vec<NativeFrame>) -> Option<()> {
+    fn has_fullscreen_descendant(&self, minimum_mode: u8) -> bool {
+        self.nodes.iter().chain(&self.floating_nodes).any(|child| {
+            child.fullscreen_mode >= minimum_mode || child.has_fullscreen_descendant(minimum_mode)
+        })
+    }
+
+    fn children(
+        &self,
+        stack: WindowStack,
+        workspace: usize,
+        floating_layer: usize,
+        out: &mut Vec<NativeFrame>,
+    ) -> Option<()> {
         for (floating, children) in [(false, &self.nodes), (true, &self.floating_nodes)] {
             // GET_TREE removes every sibling titlebar from a stacked container's rect.
             let bars = if self.layout.as_deref() == Some("stacked") {
@@ -69,11 +80,10 @@ impl Node {
                 1
             };
             for (index, child) in children.iter().enumerate() {
-                let rank = if child.fullscreen_mode != 0 {
-                    // A visible transient float can still be above a fullscreen view.
-                    1
+                let stack = if child.fullscreen_mode != 0 {
+                    2.into()
                 } else if floating {
-                    index + 2
+                    WindowStack::in_workspace(floating_layer, workspace, index)
                 } else {
                     stack
                 };
@@ -92,17 +102,13 @@ impl Node {
                             y: f64::from(r.y) - title,
                             width: r.width.into(),
                             height,
-                            stack: if rank == 0 {
-                                0.into()
-                            } else {
-                                WindowStack::in_workspace(1, workspace, rank)
-                            },
+                            stack,
                         });
                     }
                     None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
                         return None;
                     }
-                    None => child.children(rank, workspace, out)?,
+                    None => child.children(stack, workspace, floating_layer, out)?,
                 }
             }
         }
@@ -115,13 +121,21 @@ fn frames(root: Node) -> Option<Vec<NativeFrame>> {
         return None;
     }
     let mut frames = Vec::new();
+    let global_fullscreen = root.has_fullscreen_descendant(2);
     for (index, workspace) in root
         .nodes
         .into_iter()
         .flat_map(|output| output.nodes)
         .enumerate()
     {
-        workspace.children(0, index, &mut frames)?;
+        // With fullscreen active, Sway reports only transient floats as visible
+        // on this workspace (on every workspace for global fullscreen).
+        let floating_layer = if global_fullscreen || workspace.has_fullscreen_descendant(1) {
+            3
+        } else {
+            1
+        };
+        workspace.children(0.into(), index, floating_layer, &mut frames)?;
     }
     Some(frames)
 }
@@ -219,5 +233,21 @@ mod tests {
         too_big[6..10].copy_from_slice(&u32::MAX.to_ne_bytes());
         assert_eq!(read_tree(&too_big[..]), None);
         assert_eq!(read_tree(&packet(json!(["wrong tree"]))[..]), None);
+    }
+
+    #[test]
+    fn fullscreen_covers_a_float_from_another_output_but_allows_its_dialog() {
+        let mut fullscreen = view(700);
+        fullscreen["fullscreen_mode"] = json!(1);
+        let tree = json!({"type":"root","nodes":[
+            {"type":"output","nodes":[{"type":"workspace","fullscreen_mode":1,
+                "floating_nodes":[view(650)]}]},
+            {"type":"output","nodes":[{"type":"workspace","fullscreen_mode":1,
+                "nodes":[{"type":"con","nodes":[fullscreen]}],"floating_nodes":[view(710)]}]}
+        ]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(frames[1].stack > frames[0].stack);
+        assert!(frames[2].stack > frames[1].stack);
     }
 }

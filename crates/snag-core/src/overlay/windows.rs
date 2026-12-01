@@ -13,6 +13,7 @@ pub struct WindowStack {
     layer: usize,
     workspace: Option<usize>,
     order: usize,
+    possibly_hidden: bool,
 }
 
 impl From<usize> for WindowStack {
@@ -21,6 +22,7 @@ impl From<usize> for WindowStack {
             layer,
             workspace: None,
             order: 0,
+            possibly_hidden: false,
         }
     }
 }
@@ -31,7 +33,14 @@ impl WindowStack {
             layer,
             workspace: Some(workspace),
             order,
+            possibly_hidden: false,
         }
+    }
+
+    /// The frame may occlude lower windows at this rank, but cannot be snapped to.
+    pub fn possibly_hidden(mut self) -> Self {
+        self.possibly_hidden = true;
+        self
     }
 
     fn may_cover(self, other: Self) -> bool {
@@ -43,6 +52,11 @@ impl PartialOrd for WindowStack {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.layer.cmp(&other.layer) {
             Ordering::Equal if self.workspace != other.workspace => None,
+            Ordering::Equal
+                if self.order == other.order && self.possibly_hidden != other.possibly_hidden =>
+            {
+                None
+            }
             Ordering::Equal => Some(self.order.cmp(&other.order)),
             ordering => Some(ordering),
         }
@@ -246,6 +260,9 @@ impl Overlay {
         };
         let index = self.windows.iter().position(|(frame, _)| hits(frame))?;
         let stack = self.windows[index].0.stack;
+        if stack.possibly_hidden {
+            return None;
+        }
         // The first hit is foremost in its own workspace. Any hit in another
         // workspace on this layer, or tied in the same workspace, is ambiguous.
         let ambiguous = self.windows[index + 1..]
