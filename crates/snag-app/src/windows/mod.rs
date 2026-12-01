@@ -252,8 +252,9 @@ mod tests {
         assert!(!hovered(&mut overlay, 1, 1., 73.));
         assert!(hovered(&mut overlay, 1, 12., 73.));
         overlay.collapse(View::fit(size, (150, 75)).unwrap(), ScaleFactor::ONE, false);
+        // Both overview probes fit between the resting buttons.
         assert!(!hovered(&mut overlay, 0, 76., 37.));
-        assert!(hovered(&mut overlay, 0, 81., 37.));
+        assert!(hovered(&mut overlay, 0, 78., 37.));
     }
 
     #[test]

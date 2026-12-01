@@ -296,7 +296,12 @@ impl ApplicationHandler for App<'_> {
         let resting = match event {
             WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorLeft { .. }
-            | WindowEvent::Focused(true) => self.model.resting_state(),
+            | WindowEvent::Focused(true)
+            | WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+                ..
+            } => self.model.resting_state(),
             _ => None,
         };
         let redraw = match event {
