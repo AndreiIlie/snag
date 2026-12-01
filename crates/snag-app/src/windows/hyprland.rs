@@ -1,0 +1,262 @@
+use super::{
+    NativeFrame,
+    socket::{MAX_REPLY, Reply},
+    tie_workspace_overlaps,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{
+    collections::HashSet,
+    env,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
+    let path = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?)
+        .join("hypr")
+        .join(env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?)
+        .join(".socket.sock");
+    read_from(&path, deadline)
+}
+
+fn read_from(path: &Path, deadline: Instant) -> Option<Vec<NativeFrame>> {
+    let monitors: Vec<Monitor> = query(path, b"j/monitors", deadline)?;
+    let clients: Vec<Client> = query(path, b"j/clients", deadline)?;
+    frames(&monitors, &clients)
+}
+
+fn query<T: DeserializeOwned>(path: &Path, command: &[u8], deadline: Instant) -> Option<T> {
+    let reply = Reply::request(path, command, deadline).ok()?;
+    let mut bytes = Vec::new();
+    reply
+        .take(MAX_REPLY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_REPLY {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Deserialize)]
+struct Workspace {
+    address: Option<String>,
+    id: Option<i64>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Key<'a> {
+    Address(&'a str),
+    Id(i64),
+}
+
+impl Workspace {
+    fn key(&self) -> Option<Key<'_>> {
+        match self.address.as_deref() {
+            Some("") => None,
+            Some(address) => Some(Key::Address(address)),
+            None => self.id.filter(|id| *id != 0).map(Key::Id),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Monitor {
+    id: i64,
+    active_workspace: Workspace,
+    special_workspace: Workspace,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Client {
+    at: [i32; 2],
+    size: [i32; 2],
+    monitor: i64,
+    workspace: Workspace,
+    mapped: bool,
+    hidden: bool,
+    visible: Option<bool>,
+    floating: bool,
+    pinned: bool,
+    fullscreen: u8,
+    #[serde(alias = "overFullscreen")]
+    allowed_over_fullscreen: Option<bool>,
+}
+
+fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> {
+    let mut shown = Vec::new();
+    let mut fullscreen = HashSet::new();
+    for client in clients {
+        if !client.mapped || client.hidden || client.visible == Some(false) {
+            continue;
+        }
+        let output = monitors.iter().position(|m| m.id == client.monitor)?;
+        let monitor = &monitors[output];
+        if monitor.disabled {
+            continue;
+        }
+        let workspace = client.workspace.key()?;
+        let special = monitor.special_workspace.key().as_ref() == Some(&workspace);
+        if !(special
+            || monitor.active_workspace.key()? == workspace
+            || client.pinned && client.floating)
+        {
+            continue;
+        }
+        if client.fullscreen != 0 {
+            fullscreen.insert((monitor.id, special));
+        }
+        shown.push((output, client, special));
+    }
+
+    let stride = shown.len() + 1;
+    let mut result = Vec::with_capacity(shown.len());
+    let mut special_frames = vec![Vec::new(); monitors.len()];
+    for (index, (output, client, special)) in shown.into_iter().enumerate() {
+        let base = if special { 4 } else { 0 };
+        let pass = if client.pinned && client.floating {
+            8
+        } else if client.fullscreen != 0 {
+            base + 2
+        } else if fullscreen.contains(&(client.monitor, special)) {
+            if !client.floating || !client.allowed_over_fullscreen.or(client.visible)? {
+                continue;
+            }
+            base + 3
+        } else {
+            base + usize::from(client.floating)
+        };
+        // The renderer preserves client-list order for floats in each pass.
+        // It draws the focused tile last, and the IPC list records only focus history.
+        let stack = pass * stride + if client.floating { index + 1 } else { 0 };
+        let [width, height] = client.size;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let frame = NativeFrame {
+            x: client.at[0].into(),
+            y: client.at[1].into(),
+            width: width.into(),
+            height: height.into(),
+            stack,
+        };
+        if special && !client.pinned {
+            special_frames[output].push(frame);
+        } else {
+            result.push(frame);
+        }
+    }
+    // Each special workspace gets its own render pass, in workspace-list order.
+    tie_workspace_overlaps(&mut special_frames, 4 * stride);
+    result.extend(special_frames.into_iter().flatten());
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempDir;
+    use serde_json::{Value, json};
+    use std::{io::Write, os::unix::net::UnixListener, thread, time::Duration};
+
+    fn client(x: i32, workspace: &Value, extra: Value) -> Value {
+        let mut value = json!({"at":[x,-30],"size":[200,100],"monitor":1,"workspace":workspace,
+            "mapped":true,"hidden":false,"floating":false,"pinned":false,"fullscreen":0});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    }
+
+    #[test]
+    fn socket_replies_resolve_shown_workspaces_and_float_order() {
+        for (active, special, inactive) in [
+            (json!({"id":2}), json!({"id":-99}), json!({"id":3})),
+            (
+                json!({"address":"name:main"}),
+                json!({"address":"special:chat"}),
+                json!({"address":"4"}),
+            ),
+        ] {
+            let monitors = json!([{"id":1, "activeWorkspace":active, "specialWorkspace":special}]);
+            let clients = json!([
+                client(0, &inactive, json!({"floating":true,"pinned":true})),
+                client(1, &special, json!({"floating":true})),
+                client(2, &active, json!({"floating":true,"focusHistoryID":0})),
+                client(3, &active, json!({"floating":true,"focusHistoryID":8})),
+                client(4, &active, json!({"focusHistoryID":2})),
+                client(5, &active, json!({"focusHistoryID":1})),
+                client(6, &special, json!({})),
+                client(7, &inactive, json!({})),
+                client(8, &active, json!({"visible":false})),
+                client(9, &active, json!({"hidden":true})),
+                client(10, &active, json!({"mapped":false})),
+            ]);
+            let dir = TempDir::new();
+            let path = dir.0.join("hypr.sock");
+            let socket = UnixListener::bind(&path).unwrap();
+            let server = thread::spawn(move || {
+                for (command, value) in [("j/monitors", monitors), ("j/clients", clients)] {
+                    let (mut stream, _) = socket.accept().unwrap();
+                    let mut request = vec![0; command.len()];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(request, command.as_bytes());
+                    stream.write_all(value.to_string().as_bytes()).unwrap();
+                }
+            });
+            let frames = read_from(&path, Instant::now() + Duration::from_secs(2)).unwrap();
+            server.join().unwrap();
+            assert_eq!(frames.len(), 7);
+            assert_eq!(
+                (frames[0].y, frames[0].width, frames[0].height),
+                (-30., 200., 100.)
+            );
+            let rank = |x| frames.iter().find(|f| f.x == x as f64).unwrap().stack;
+            assert_eq!(rank(4), rank(5));
+            for (below, above) in [(5, 2), (2, 3), (3, 6), (6, 1), (1, 0)] {
+                assert!(rank(below) < rank(above));
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_hides_lower_clients_and_preserves_a_float_allowed_above_it() {
+        let ws = json!({"id":5});
+        let monitors: Vec<Monitor> = serde_json::from_value(json!([{"id":1,
+            "activeWorkspace":ws, "specialWorkspace":{"id":0,"name":""}}]))
+        .unwrap();
+        let clients: Vec<Client> = serde_json::from_value(json!([
+            client(1, &ws, json!({"floating":true,"overFullscreen":true})),
+            client(2, &ws, json!({"fullscreen":2})),
+            client(3, &ws, json!({"floating":true,"overFullscreen":false})),
+            client(4, &ws, json!({})),
+        ]))
+        .unwrap();
+        let found = frames(&monitors, &clients).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].stack > found[1].stack);
+    }
+
+    #[test]
+    fn malformed_or_missing_socket_reply_falls_back() {
+        let dir = TempDir::new();
+        let path = dir.0.join("missing");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(read_from(&path, deadline), None);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(b"unknown request").unwrap();
+        });
+        assert_eq!(read_from(&path, deadline), None);
+        server.join().unwrap();
+    }
+}

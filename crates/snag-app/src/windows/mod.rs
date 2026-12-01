@@ -1,3 +1,6 @@
+mod hyprland;
+mod socket;
+mod sway;
 mod x11;
 
 use crate::session::Session;
@@ -21,6 +24,45 @@ pub(super) struct NativeFrame {
     pub width: f64,
     pub height: f64,
     pub stack: usize,
+}
+
+impl NativeFrame {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+}
+
+/// A compositor may list windows in paint order within each workspace while
+/// omitting the order between workspaces. Tie the affected layers where such
+/// workspaces overlap. Individual frames keep their full capture rectangles.
+fn tie_workspace_overlaps(workspaces: &mut [Vec<NativeFrame>], first: usize) {
+    let mut uncertain = vec![false; workspaces.len()];
+    for (i, workspace) in workspaces.iter().enumerate() {
+        for (j, previous) in workspaces[..i].iter().enumerate() {
+            if workspace
+                .iter()
+                .filter(|frame| frame.stack >= first)
+                .any(|frame| {
+                    previous
+                        .iter()
+                        .any(|other| other.stack >= first && frame.overlaps(other))
+                })
+            {
+                uncertain[i] = true;
+                uncertain[j] = true;
+            }
+        }
+    }
+    for (workspace, uncertain) in workspaces.iter_mut().zip(uncertain) {
+        if uncertain {
+            for frame in workspace {
+                frame.stack = frame.stack.min(first);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +114,9 @@ impl Provider {
     fn read(self, deadline: Instant) -> Option<Vec<NativeFrame>> {
         match self {
             Self::X11 => x11::read(deadline),
-            Self::Sway | Self::Hyprland | Self::Niri | Self::Gnome => None,
+            Self::Sway => sway::read(deadline),
+            Self::Hyprland => hyprland::read(deadline),
+            Self::Niri | Self::Gnome => None,
         }
     }
 }

@@ -1,0 +1,199 @@
+use super::{
+    NativeFrame,
+    socket::{MAX_REPLY, Reply},
+    tie_workspace_overlaps,
+};
+use serde::Deserialize;
+use std::{env, io::Read, path::Path, time::Instant};
+
+const GET_TREE: u32 = 4;
+
+pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
+    let path = env::var_os("SWAYSOCK")?;
+    let mut request = *b"i3-ipc\0\0\0\0\0\0\0\0";
+    request[10..].copy_from_slice(&GET_TREE.to_ne_bytes());
+    let reply = Reply::request(Path::new(&path), &request, deadline).ok()?;
+    read_tree(reply)
+}
+
+fn read_tree(mut reply: impl Read) -> Option<Vec<NativeFrame>> {
+    let mut header = [0; 14];
+    reply.read_exact(&mut header).ok()?;
+    if &header[..6] != b"i3-ipc" || header[10..] != GET_TREE.to_ne_bytes() {
+        return None;
+    }
+    let length = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
+    if length > MAX_REPLY {
+        return None;
+    }
+    let mut body = vec![0; length];
+    reply.read_exact(&mut body).ok()?;
+    frames(serde_json::from_slice(&body).ok()?)
+}
+
+#[derive(Deserialize)]
+struct Node {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    nodes: Vec<Node>,
+    #[serde(default)]
+    floating_nodes: Vec<Node>,
+    layout: Option<String>,
+    rect: Option<Rect>,
+    deco_rect: Option<Decoration>,
+    visible: Option<bool>,
+    #[serde(default)]
+    fullscreen_mode: u8,
+}
+
+#[derive(Deserialize)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Deserialize)]
+struct Decoration {
+    height: u32,
+}
+
+impl Node {
+    fn children(&self, stack: usize, out: &mut Vec<NativeFrame>) -> Option<()> {
+        for (floating, children) in [(false, &self.nodes), (true, &self.floating_nodes)] {
+            // GET_TREE removes every sibling titlebar from a stacked container's rect.
+            let bars = if self.layout.as_deref() == Some("stacked") {
+                children.len()
+            } else {
+                1
+            };
+            for (index, child) in children.iter().enumerate() {
+                let rank = if child.fullscreen_mode != 0 {
+                    // A visible transient float can still be above a fullscreen view.
+                    1
+                } else if floating {
+                    index + 2
+                } else {
+                    stack
+                };
+                match child.visible {
+                    Some(false) => continue,
+                    Some(true) => {
+                        let r = child.rect.as_ref()?;
+                        let title = f64::from(child.deco_rect.as_ref()?.height) * bars as f64;
+                        let height = f64::from(r.height) + title;
+                        if r.width <= 0 || height <= 0. {
+                            return None;
+                        }
+                        out.push(NativeFrame {
+                            x: r.x.into(),
+                            y: f64::from(r.y) - title,
+                            width: r.width.into(),
+                            height,
+                            stack: rank,
+                        });
+                    }
+                    None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
+                        return None;
+                    }
+                    None => child.children(rank, out)?,
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn frames(root: Node) -> Option<Vec<NativeFrame>> {
+    if root.kind != "root" {
+        return None;
+    }
+    let mut workspaces = Vec::new();
+    for output in root.nodes {
+        for workspace in output.nodes {
+            let mut frames = Vec::new();
+            workspace.children(0, &mut frames)?;
+            if !frames.is_empty() {
+                workspaces.push(frames);
+            }
+        }
+    }
+    // Floating lists belong to individual workspaces. When their windows cross
+    // outputs and overlap, GET_TREE does not give their relative scene order.
+    tie_workspace_overlaps(&mut workspaces, 1);
+    Some(workspaces.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn packet(tree: Value) -> Vec<u8> {
+        let body = serde_json::to_vec(&tree).unwrap();
+        let mut bytes = b"i3-ipc".to_vec();
+        bytes.extend((body.len() as u32).to_ne_bytes());
+        bytes.extend(GET_TREE.to_ne_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    fn view(x: i32) -> Value {
+        json!({"type":"con", "visible":true,
+            "rect":{"x":x, "y":30, "width":100, "height":70}, "deco_rect":{"height":10}})
+    }
+
+    #[test]
+    fn tree_reads_visible_decorated_frames_and_workspace_float_order() {
+        let stacked = json!({"type":"con", "layout":"stacked", "nodes":[
+            {"type":"con", "visible":false}, view(-40)]});
+        let tab = json!({"type":"con", "layout":"tabbed", "nodes":[
+            view(-10), {"type":"con", "visible":false}]});
+        let tree = json!({"type":"root", "nodes":[
+            {"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch",
+                "floating_nodes":[{"type":"floating_con","visible":false}]}]},
+            {"type":"output","nodes":[{"type":"workspace","nodes":[stacked], "floating_nodes":[
+                {"type":"floating_con","nodes":[tab]}, view(10)]}]}
+        ]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            (frames[0].x, frames[0].y, frames[0].height),
+            (-40., 10., 90.)
+        );
+        assert_eq!(
+            (frames[1].x, frames[1].y, frames[1].height),
+            (-10., 20., 80.)
+        );
+        assert_eq!(frames[2].x, 10.);
+        assert!(frames[0].stack < frames[1].stack && frames[1].stack < frames[2].stack);
+    }
+
+    #[test]
+    fn cross_output_float_overlap_has_no_reliable_order() {
+        let output = |x| {
+            json!({"type":"output","nodes":[{"type":"workspace",
+            "floating_nodes":[view(x - 100), view(x)]}]})
+        };
+        let tree = json!({"type":"root","nodes":[output(-50),output(0)]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames[1].stack, frames[2].stack);
+    }
+
+    #[test]
+    fn rejects_incomplete_mistyped_or_oversized_tree_replies() {
+        let bytes = packet(json!({"type":"root","nodes":[]}));
+        assert_eq!(read_tree(&bytes[..bytes.len() - 1]), None);
+        for index in [0, 10] {
+            let mut bad = bytes.clone();
+            bad[index] ^= 1;
+            assert_eq!(read_tree(&bad[..]), None);
+        }
+        let mut too_big = bytes;
+        too_big[6..10].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(read_tree(&too_big[..]), None);
+        assert_eq!(read_tree(&packet(json!(["wrong tree"]))[..]), None);
+    }
+}
