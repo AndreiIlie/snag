@@ -1,6 +1,10 @@
 mod monitors;
 
-use crate::run::{Choice, OverlayWindow};
+use crate::{
+    run::{Choice, OverlayWindow},
+    session::Session,
+    windows,
+};
 use monitors::{DesktopView, MonitorRegion, drag_destination, monitor_layout};
 use snag_core::{
     annotation::Tool,
@@ -14,7 +18,7 @@ use snag_core::{
     view::View,
 };
 use softbuffer::{Context, Surface};
-use std::{error::Error, num::NonZeroU32, rc::Rc};
+use std::{error::Error, num::NonZeroU32, rc::Rc, time::Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -26,7 +30,7 @@ use winit::{
     window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
 };
 
-pub struct FullscreenOverlay;
+pub struct FullscreenOverlay(pub Session);
 
 impl OverlayWindow for FullscreenOverlay {
     fn choose(
@@ -37,6 +41,7 @@ impl OverlayWindow for FullscreenOverlay {
         let capture = (shot.image.width(), shot.image.height());
         let mut app = App {
             capture,
+            session: self.0,
             model: Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE)
                 .with_accept_on_select(accept_on_select),
             backdrop: Backdrop::new(&shot.image),
@@ -77,6 +82,7 @@ impl Slot {
 
 struct App<'a> {
     capture: (u32, u32),
+    session: Session,
     model: Overlay,
     backdrop: Backdrop<'a>,
     context: Option<Context<OwnedDisplayHandle>>,
@@ -88,11 +94,20 @@ struct App<'a> {
 impl App<'_> {
     fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
         self.context = Some(Context::new(events.owned_display_handle())?);
-        let (layout, overview_can_capture_monitor) = monitor_layout(events, self.capture);
-        if layout.len() > 1 && self.open_monitors(events, &layout).is_ok() {
-            return Ok(());
+        let deadline = Instant::now() + windows::LOOKUP_TIMEOUT;
+        let layout = monitor_layout(events, self.capture, deadline);
+        let same_session = matches!(self.session, Session::Wayland { .. }) == events.is_wayland();
+        let frames = layout
+            .transform
+            .filter(|_| same_session)
+            .map_or_else(Vec::new, |transform| {
+                windows::snapshot(self.session, transform, deadline)
+            });
+        if layout.monitors.len() <= 1 || self.open_monitors(events, &layout.monitors).is_err() {
+            self.open_overview(events, layout.overview_can_capture_monitor)?;
         }
-        self.open_overview(events, overview_can_capture_monitor)
+        self.model.set_windows(frames, layout.slices);
+        Ok(())
     }
 
     fn slot(
@@ -300,10 +315,7 @@ impl ApplicationHandler for App<'_> {
                     y: position.y,
                 },
             ),
-            WindowEvent::CursorLeft { .. } => {
-                self.model.pointer_left_at(index);
-                false
-            }
+            WindowEvent::CursorLeft { .. } => self.model.pointer_left_at(index),
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state,

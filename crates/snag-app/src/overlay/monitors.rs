@@ -1,10 +1,11 @@
 use snag_core::{
     geometry::{PixelRect, Point},
     monitor::{
-        LogicalMonitor, PixelMonitor, WindowMonitor, map_wayland_layout, map_x11_layout,
-        pair_wayland_monitors,
+        CaptureTransform, LogicalMonitor, MappedMonitor, PixelMonitor, WindowMonitor,
+        map_x11_layout, pair_wayland_monitors, wayland_capture_layout,
     },
 };
+use std::time::Instant;
 use winit::{
     dpi::PhysicalSize,
     event_loop::ActiveEventLoop,
@@ -28,36 +29,53 @@ pub(super) struct MonitorRegion {
     pub(super) slice: PixelRect,
 }
 
-/// Each monitor a window can fill and its slice of the capture, plus whether
-/// the full capture is known to cover just one monitor.
+pub(super) struct Layout {
+    pub monitors: Vec<(MonitorHandle, MonitorRegion)>,
+    pub overview_can_capture_monitor: bool,
+    pub transform: Option<CaptureTransform>,
+    pub slices: Vec<PixelRect>,
+}
+
 pub(super) fn monitor_layout(
     events: &ActiveEventLoop,
     capture: (u32, u32),
-) -> (Vec<(MonitorHandle, MonitorRegion)>, bool) {
+    deadline: Instant,
+) -> Layout {
     let handles: Vec<_> = events.available_monitors().collect();
-    let (layout, single_monitor) = if events.is_wayland() {
-        let logical = crate::monitors::query_wayland_monitors();
+    if events.is_wayland() {
+        let logical = crate::windows::bounded(deadline, crate::monitors::query_wayland_monitors);
         let single =
             handles.len() == 1 && logical.as_ref().is_none_or(|outputs| outputs.len() == 1);
-        (
-            logical.and_then(|outputs| wayland_layout(&handles, &outputs, capture)),
-            single,
-        )
+        let outputs = logical.as_deref().unwrap_or_default();
+        let mapping = wayland_capture_layout(outputs, capture);
+        let (transform, mapped) = mapping.unzip();
+        let mapped = mapped.unwrap_or_default();
+        // The image transform and slices remain valid in an overview even when
+        // the window system cannot pair the outputs to individual windows.
+        let monitors = wayland_layout(&handles, outputs, &mapped).unwrap_or_default();
+        Layout {
+            overview_can_capture_monitor: single || monitors.len() == 1,
+            monitors,
+            transform,
+            slices: mapped.into_iter().map(|m| m.slice).collect(),
+        }
     } else {
         let single = matches!(handles.as_slice(), [h] if MonitorHandleExtX11::native_id(h) != 0);
-        (x11_layout(&handles, capture), single)
-    };
-    let layout = layout.unwrap_or_default();
-    let overview_can_capture_monitor = single_monitor || layout.len() == 1;
-    (layout, overview_can_capture_monitor)
+        let monitors = x11_layout(&handles, capture).unwrap_or_default();
+        Layout {
+            overview_can_capture_monitor: single || monitors.len() == 1,
+            slices: monitors.iter().map(|(_, m)| m.slice).collect(),
+            monitors,
+            transform: Some(CaptureTransform::root_pixels(capture)),
+        }
+    }
 }
 
 fn wayland_layout(
     handles: &[MonitorHandle],
     outputs: &[LogicalMonitor],
-    capture: (u32, u32),
+    mapped: &[MappedMonitor],
 ) -> Option<Vec<(MonitorHandle, MonitorRegion)>> {
-    let mapped = map_wayland_layout(outputs, capture)?;
     let available: Vec<_> = handles
         .iter()
         .map(|h| WindowMonitor {
@@ -65,10 +83,10 @@ fn wayland_layout(
             name: h.name(),
         })
         .collect();
-    let pairs = pair_wayland_monitors(&mapped, &available)?;
+    let pairs = pair_wayland_monitors(mapped, &available)?;
     Some(
         mapped
-            .into_iter()
+            .iter()
             .zip(outputs)
             .zip(pairs)
             .map(|((mapped, output), i)| {

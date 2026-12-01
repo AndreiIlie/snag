@@ -57,12 +57,55 @@ fn bounding_box(rects: &[Span]) -> Option<Span> {
     ))
 }
 
+/// Maps desktop coordinates to the frozen image, rounding shared edges identically.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureTransform {
+    origin: (f64, f64),
+    scale: (f64, f64),
+    capture: (u32, u32),
+}
+
+impl CaptureTransform {
+    /// X11 root window coordinates already address capture pixels.
+    pub fn root_pixels(capture: (u32, u32)) -> Self {
+        Self {
+            origin: (0.0, 0.0),
+            scale: (1.0, 1.0),
+            capture,
+        }
+    }
+
+    pub fn rect(self, x: f64, y: f64, width: f64, height: f64) -> Option<PixelRect> {
+        let (right, bottom) = (x + width, y + height);
+        if ![x, y, right, bottom].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let edge = |v: f64, origin: f64, scale: f64, limit: u32| {
+            ((v - origin) * scale).round().clamp(0.0, f64::from(limit)) as u32
+        };
+        PixelRect::new(
+            edge(x, self.origin.0, self.scale.0, self.capture.0),
+            edge(y, self.origin.1, self.scale.1, self.capture.1),
+            edge(right, self.origin.0, self.scale.0, self.capture.0),
+            edge(bottom, self.origin.1, self.scale.1, self.capture.1),
+        )
+    }
+}
+
 /// The capture is the logical desktop drawn at one scale. Return each monitor's slice
 /// of it, or None when the layout does not explain the capture's size.
 pub fn map_wayland_layout(
     monitors: &[LogicalMonitor],
     capture: (u32, u32),
 ) -> Option<Vec<MappedMonitor>> {
+    wayland_capture_layout(monitors, capture).map(|(_, mapped)| mapped)
+}
+
+/// Recover the transform and monitor slices from the same validated edges.
+pub fn wayland_capture_layout(
+    monitors: &[LogicalMonitor],
+    capture: (u32, u32),
+) -> Option<(CaptureTransform, Vec<MappedMonitor>)> {
     let (cw, ch) = (f64::from(capture.0), f64::from(capture.1));
     if capture.0 == 0 || capture.1 == 0 {
         return None;
@@ -93,25 +136,22 @@ pub fn map_wayland_layout(
     {
         return None;
     }
-    let edge = |v: i64, min: i64, scale: f64, limit: u32| {
-        (((v - min) as f64 * scale).round() as i64).clamp(0, i64::from(limit)) as u32
+    let transform = CaptureTransform {
+        origin: (min_x as f64, min_y as f64),
+        scale: (sx, sy),
+        capture,
     };
-    monitors
+    let mapped = monitors
         .iter()
-        .zip(&rects)
-        .map(|(m, r)| {
+        .map(|m| {
             Some(MappedMonitor {
                 id: m.id,
                 name: m.name.clone(),
-                slice: PixelRect::new(
-                    edge(r.0, min_x, sx, capture.0),
-                    edge(r.1, min_y, sy, capture.1),
-                    edge(r.2, min_x, sx, capture.0),
-                    edge(r.3, min_y, sy, capture.1),
-                )?,
+                slice: transform.rect(m.x.into(), m.y.into(), m.width.into(), m.height.into())?,
             })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some((transform, mapped))
 }
 
 /// For each mapped monitor, the index of its window monitor: by name when every
@@ -213,6 +253,25 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn spanning_window_uses_the_same_rounded_edges_as_the_monitors() {
+        let outputs = [
+            logical(1, -1536, -64, 1536, 864, 2.0),
+            logical(2, 0, -64, 1707, 960, 1.0),
+        ];
+        let (map, slices) = wayland_capture_layout(&outputs, (4865, 1440)).unwrap();
+        let window = map.rect(-100.5, -64.0, 100.5, 864.0).unwrap();
+        assert_eq!(window.left(), 2153);
+        assert_eq!(window.right(), slices[1].slice.left());
+        assert_eq!(window.bottom(), slices[0].slice.bottom());
+        assert_eq!(
+            map.rect(-1600.0, -80.0, 2000.0, 1100.0),
+            PixelRect::new(0, 0, 2904, 1440),
+        );
+        assert!(map.rect(1800.0, 100.0, 10.0, 10.0).is_none());
+        assert!(map.rect(0.0, f64::NAN, 1.0, 1.0).is_none());
     }
 
     #[test]
