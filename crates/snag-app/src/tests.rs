@@ -1,6 +1,7 @@
 use crate::{
     cli::{Command, Destination},
     clock::Clock,
+    report,
     run::{Choice, OverlayWindow, RunError, SaveDialog, run},
 };
 use snag_core::{
@@ -638,5 +639,64 @@ fn gui_copy_and_save_deliver_the_drawn_annotation_in_the_crop() {
         assert_eq!((result.width(), result.height()), (100, 66));
         let i = (35 * 100 + 50) * 4;
         assert_eq!(&result.pixels()[i..i + 4], &[255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn report_notifies_capture_failures_only_without_a_terminal() {
+    let capture = RunError::Capture(CaptureError("Screenshot portal: denied".into()));
+    let line = "snag: screen capture failed: Screenshot portal: denied\n";
+    let mut notified = Vec::new();
+    let mut stderr = Vec::new();
+    report(&capture, false, &mut stderr, |summary, body| {
+        notified.push((summary.to_owned(), body.to_owned()));
+        Ok(())
+    });
+    assert_eq!(String::from_utf8(stderr).unwrap(), line);
+    assert_eq!(
+        notified,
+        [(
+            "Screen capture failed".to_owned(),
+            "Screenshot portal: denied".to_owned()
+        )]
+    );
+
+    let mut stderr = Vec::new();
+    report(&capture, true, &mut stderr, |_, _| {
+        panic!("terminal run notified")
+    });
+    assert_eq!(String::from_utf8(stderr).unwrap(), line);
+
+    let mut stderr = Vec::new();
+    report(&capture, false, &mut stderr, |_, _| {
+        Err("no session bus".into())
+    });
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("{line}snag: could not show a desktop notification: no session bus\n")
+    );
+}
+
+#[test]
+fn report_never_notifies_cancellation_or_other_errors() {
+    let errors: [Box<dyn std::error::Error>; 5] = [
+        Box::new(RunError::Cancelled),
+        Box::new(RunError::Overlay("no display".into())),
+        Box::new(RunError::Export(decode_png(b"invalid PNG").unwrap_err())),
+        Box::new(RunError::Destinations {
+            save: Some("could not save shot.png: denied".into()),
+            clipboard: Some(ClipboardError("helper exited".into())),
+        }),
+        Box::new(io::Error::other("invalid config")),
+    ];
+    for error in errors {
+        let mut stderr = Vec::new();
+        report(error.as_ref(), false, &mut stderr, |_, _| {
+            panic!("{error} notified")
+        });
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("snag: {error}\n")
+        );
     }
 }

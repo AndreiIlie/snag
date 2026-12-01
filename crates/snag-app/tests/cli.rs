@@ -24,6 +24,10 @@ fn reports_missing_display_for_gui_and_full_capture() {
             .args(args)
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DISPLAY")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/snag-test-bus",
+            )
             .env("XDG_CONFIG_HOME", &config)
             .output()
             .unwrap();
