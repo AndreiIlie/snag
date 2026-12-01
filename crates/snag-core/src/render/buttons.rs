@@ -7,7 +7,15 @@ use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform,
 };
 
-pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
+pub(super) fn draw(
+    frame: &mut PixmapMut<'_>,
+    bar: Option<Toolbar>,
+    snap: Option<[i64; 4]>,
+    overlay: &Overlay,
+) {
+    if bar.is_none() && snap.is_none() {
+        return;
+    }
     // All icons use the same 32-unit square, scaled with their hit boxes.
     let mut background = PathBuilder::new();
     background.move_to(5.0, 0.0);
@@ -31,21 +39,36 @@ pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    for (action, rect) in bar.buttons() {
-        let scale = rect.width() as f32 / 32.0;
+    let toolbar = bar
+        .into_iter()
+        .flat_map(Toolbar::buttons)
+        .map(|(button, rect)| {
+            (
+                Some(button),
+                [
+                    i64::from(rect.left()),
+                    rect.top().into(),
+                    rect.right().into(),
+                    rect.bottom().into(),
+                ],
+            )
+        });
+    for (action, [left, top, right, bottom]) in
+        snap.into_iter().map(|edges| (None, edges)).chain(toolbar)
+    {
         let transform = Transform::from_row(
-            scale,
+            (right - left) as f32 / 32.0,
             0.0,
             0.0,
-            scale,
-            rect.left() as f32,
-            rect.top() as f32,
+            (bottom - top) as f32 / 32.0,
+            left as f32,
+            top as f32,
         );
         let mut active = Paint::default();
         active.set_color_rgba8(28, 104, 172, 255);
         frame.fill_path(
             &background,
-            if overlay.active(action) {
+            if action.is_some_and(|button| overlay.active(button)) {
                 &active
             } else {
                 &dark
@@ -60,6 +83,12 @@ pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
             for &(x, y) in &coords[1..] {
                 p.line_to(x, y);
             }
+        };
+        let Some(action) = action else {
+            icon.push_rect(Rect::from_xywh(6., 8., 20., 16.).unwrap());
+            polyline(&mut icon, &[(6., 13.), (26., 13.)]);
+            frame.stroke_path(&icon.finish().unwrap(), &white, &stroke, transform, None);
+            continue;
         };
         match action {
             Button::Tool(Tool::Arrow) => {

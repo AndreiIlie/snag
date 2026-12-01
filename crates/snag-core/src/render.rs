@@ -114,9 +114,12 @@ pub fn render_overlay_for(
     if let Some(shape) = overlay.selected() {
         annotations::marker(&mut frame, shape, ts, bounds, border_width);
     }
-    if let Some(bar) = overlay.toolbar_at(monitor) {
-        buttons::draw(&mut frame, bar, overlay);
-    }
+    let snap = overlay.hover.and_then(|hover| {
+        let rect = view.visible_pixels(hover.rect)?;
+        draw_outline(&mut frame, view, hover.rect, rect, scale);
+        hover.button_edges(monitor, view)
+    });
+    buttons::draw(&mut frame, overlay.toolbar_at(monitor), snap, overlay);
     Ok(())
 }
 
@@ -158,28 +161,57 @@ fn draw_selection(
     fill(0.0, top, left, bottom, DIM);
     fill(right, top, width, bottom, DIM);
 
-    let stroke = scale.get().round().max(1.0);
-    // An edge that lies on another monitor leaves no border at the seam.
-    let (region, shown) = (selection.rect(), view.source);
-    if region.top() >= shown.top() {
-        fill(left, top, right, (top + stroke).min(bottom), BORDER);
-    }
-    if region.bottom() <= shown.bottom() {
-        fill(left, (bottom - stroke).max(top), right, bottom, BORDER);
-    }
-    if region.left() >= shown.left() {
-        fill(left, top, (left + stroke).min(right), bottom, BORDER);
-    }
-    if region.right() <= shown.right() {
-        fill((right - stroke).max(left), top, right, bottom, BORDER);
-    }
+    draw_outline(frame, view, selection.rect(), rect, scale);
 
     let side = handle_size(scale).min(2.0 * width.max(height) + 2.0);
     for handle in Handle::ALL {
         let center = view.window_point(selection.handle_position(handle));
         let x = center.x as f64 - (side / 2.0).floor();
         let y = center.y as f64 - (side / 2.0).floor();
-        fill(x, y, x + side, y + side, HANDLE);
+        fill_clipped(
+            frame,
+            clip,
+            [x as f32, y as f32, (x + side) as f32, (y + side) as f32],
+            HANDLE,
+        );
+    }
+}
+
+fn draw_outline(
+    frame: &mut PixmapMut<'_>,
+    view: View,
+    region: PixelRect,
+    rect: PixelRect,
+    scale: ScaleFactor,
+) {
+    let (left, top, right, bottom) = (
+        f64::from(rect.left()),
+        f64::from(rect.top()),
+        f64::from(rect.right()),
+        f64::from(rect.bottom()),
+    );
+    let mut fill = |left: f64, top: f64, right: f64, bottom: f64| {
+        fill_clipped(
+            frame,
+            view.bounds,
+            [left as f32, top as f32, right as f32, bottom as f32],
+            BORDER,
+        );
+    };
+    let stroke = scale.get().round().max(1.0);
+    // An edge that lies on another monitor leaves no border at the seam.
+    let shown = view.source;
+    if region.top() >= shown.top() {
+        fill(left, top, right, (top + stroke).min(bottom));
+    }
+    if region.bottom() <= shown.bottom() {
+        fill(left, (bottom - stroke).max(top), right, bottom);
+    }
+    if region.left() >= shown.left() {
+        fill(left, top, (left + stroke).min(right), bottom);
+    }
+    if region.right() <= shown.right() {
+        fill((right - stroke).max(left), top, right, bottom);
     }
 }
 
@@ -218,6 +250,55 @@ fn fill_clipped(
 mod tests {
     use super::*;
     use crate::{geometry::Point, image::RgbaImage};
+
+    #[test]
+    fn hovered_frame_and_button_span_a_scaled_seam_without_an_internal_border() {
+        use crate::overlay::WindowFrame;
+        use crate::toolbar::Action;
+        let capture = (300, 160);
+        let views = [
+            (PixelRect::new(0, 0, 100, 160).unwrap(), (100, 160)),
+            (PixelRect::new(100, 0, 300, 160).unwrap(), (100, 80)),
+        ];
+        let mut overlay = Overlay::new_monitors(
+            views
+                .map(|(source, size)| {
+                    (
+                        View::slice(capture, source, size).unwrap(),
+                        ScaleFactor::ONE,
+                    )
+                })
+                .into(),
+        )
+        .unwrap()
+        .with_accept_on_select(Some(Action::Copy));
+        let rect = PixelRect::new(20, 20, 180, 100).unwrap();
+        overlay.set_windows(vec![WindowFrame { rect, stack: 0 }], vec![]);
+        overlay.pointer_moved_at(0, Point { x: 22., y: 35. });
+        let image = RgbaImage::new(300, 160, [200, 200, 200, 255].repeat(300 * 160)).unwrap();
+        let mut backdrop = Backdrop::new(&image);
+        for (monitor, (_, (width, height))) in views.into_iter().enumerate() {
+            let mut frame = vec![0; (width * height * 4) as usize];
+            render_overlay_for(&mut backdrop, &overlay, monitor, &mut frame).unwrap();
+            let pixel = |x, y| frame.as_chunks::<4>().0[(y * width + x) as usize];
+            let (border, seam, icon) = if monitor == 0 {
+                ((40, 20), (99, 23), (95, 40))
+            } else {
+                ((15, 10), (0, 11), (2, 20))
+            };
+            assert_eq!(pixel(border.0, border.1), BORDER);
+            assert_eq!(pixel(seam.0, seam.1), [100, 100, 100, 255]);
+            assert_eq!(pixel(icon.0, icon.1), [33, 37, 43, 255]);
+            assert!(frame.as_chunks::<4>().0.contains(&[255, 255, 255, 255]));
+        }
+        // The same centered button owns both sides of the seam during a grab.
+        overlay.pointer_moved_at(0, Point { x: 99., y: 60. });
+        overlay.press();
+        assert!(overlay.is_dragging());
+        overlay.pointer_moved_on(0, 1, Point { x: 1., y: 30. });
+        assert_eq!(overlay.release().1, Some(Action::Copy));
+        assert_eq!(overlay.crop(), Some(rect));
+    }
 
     #[test]
     fn fitted_frame_draws_letterbox_crop_and_toolbar_and_packs_in_place() {

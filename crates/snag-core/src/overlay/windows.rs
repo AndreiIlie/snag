@@ -1,0 +1,500 @@
+use super::{MonitorView, Overlay};
+use crate::{
+    geometry::{PixelPoint, PixelRect, Point},
+    toolbar::Toolbar,
+    view::View,
+};
+
+/// An application frame in capture pixels. Higher stacks are in front.
+/// Frames sharing a stack have unknown relative order where they overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub rect: PixelRect,
+    pub stack: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowHover {
+    pub rect: PixelRect,
+    button: SnapButton,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapButton {
+    // Capture pixels, so a button centered at a monitor seam spans both views.
+    Centered(PixelRect),
+    // A visible part on the pointer's monitor, in physical window pixels.
+    Exposed { monitor: usize, rect: PixelRect },
+}
+
+impl WindowHover {
+    /// Unclipped physical button edges for drawing its icon across a monitor seam.
+    pub(crate) fn button_edges(self, monitor: usize, view: View) -> Option<[i64; 4]> {
+        match self.button {
+            SnapButton::Centered(rect) => {
+                rect.intersection(view.source)?;
+                let [l, t, r, b] = view.window_edges(rect);
+                (l < r && t < b).then_some([l, t, r, b])
+            }
+            SnapButton::Exposed {
+                monitor: owner,
+                rect,
+            } => (owner == monitor).then_some([
+                rect.left().into(),
+                rect.top().into(),
+                rect.right().into(),
+                rect.bottom().into(),
+            ]),
+        }
+    }
+
+    pub(super) fn hit(self, monitor: usize, view: View, point: Point) -> bool {
+        self.button_edges(monitor, view)
+            .is_some_and(|[l, t, r, b]| {
+                (l as f64..r as f64).contains(&point.x) && (t as f64..b as f64).contains(&point.y)
+            })
+    }
+}
+
+fn center(rect: PixelRect) -> PixelPoint {
+    PixelPoint {
+        x: i64::from(rect.left() + rect.width() / 2),
+        y: i64::from(rect.top() + rect.height() / 2),
+    }
+}
+
+fn centered_button(part: PixelRect, width: u32, height: u32) -> PixelRect {
+    let width = width.clamp(1, part.width());
+    let height = height.clamp(1, part.height());
+    let x = part.left() + (part.width() / 2 - width / 2);
+    let y = part.top() + (part.height() / 2 - height / 2);
+    PixelRect::new(x, y, x + width, y + height).unwrap()
+}
+
+// Largest centered pixel span that stops before [start, end).
+fn clear_span(mid: i64, start: u32, end: u32) -> f64 {
+    if mid < i64::from(start) {
+        (2 * (i64::from(start) - mid)) as f64
+    } else if mid >= i64::from(end) {
+        (2 * (mid - i64::from(end)) + 1) as f64
+    } else {
+        0.
+    }
+}
+
+// Partition around each obstruction in a fixed order. Every point in the
+// resulting piece chooses the same piece, including the path to its center.
+fn exposed_part(
+    mut part: PixelRect,
+    point: Point,
+    obstacles: impl Iterator<Item = PixelRect>,
+) -> Option<PixelRect> {
+    for obstacle in obstacles {
+        let Some(cut) = part.intersection(obstacle) else {
+            continue;
+        };
+        let (l, t, r, b) = (part.left(), part.top(), part.right(), part.bottom());
+        part = if point.y < f64::from(cut.top()) {
+            PixelRect::new(l, t, r, cut.top())
+        } else if point.y >= f64::from(cut.bottom()) {
+            PixelRect::new(l, cut.bottom(), r, b)
+        } else if point.x < f64::from(cut.left()) {
+            PixelRect::new(l, cut.top(), cut.left(), cut.bottom())
+        } else if point.x >= f64::from(cut.right()) {
+            PixelRect::new(cut.right(), cut.top(), r, cut.bottom())
+        } else {
+            None
+        }?;
+    }
+    Some(part)
+}
+
+impl Overlay {
+    /// Install the frozen frames and any known display slices, in capture pixels.
+    /// Keeping the slices excludes gaps even when the whole desktop is shown fitted.
+    pub fn set_windows(&mut self, mut windows: Vec<WindowFrame>, outputs: Vec<PixelRect>) {
+        let (w, h) = self.capture();
+        let image = PixelRect::new(0, 0, w, h).unwrap();
+        windows.retain_mut(|window| {
+            let Some(rect) = window.rect.intersection(image) else {
+                return false;
+            };
+            window.rect = rect;
+            true
+        });
+        windows.sort_by_key(|window| std::cmp::Reverse(window.stack));
+        self.windows = windows;
+        self.window_outputs = if outputs.is_empty() {
+            self.monitors.iter().map(|m| m.view.source).collect()
+        } else {
+            outputs
+        };
+        self.refresh_hover();
+    }
+
+    pub(super) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
+        let MonitorView { view, scale } = self.monitors[monitor];
+        self.accept_on_select
+            .is_none()
+            .then(|| Toolbar::place_resting(view.window, scale, self.monitors.len() > 1))?
+    }
+
+    fn front_window(&self, view: View, at: Point) -> Option<usize> {
+        let hits = |window: &WindowFrame| {
+            view.visible_pixels(window.rect)
+                .is_some_and(|r| r.contains(at))
+        };
+        let index = self.windows.iter().position(hits)?;
+        let ambiguous = self.windows[index + 1..]
+            .iter()
+            .take_while(|window| window.stack == self.windows[index].stack)
+            .any(hits);
+        (!ambiguous).then_some(index)
+    }
+
+    pub(super) fn refresh_hover(&mut self) -> bool {
+        let next = self.hover_at_pointer();
+        std::mem::replace(&mut self.hover, next) != next
+    }
+
+    fn hover_at_pointer(&self) -> Option<WindowHover> {
+        if self.windows.is_empty() || self.drag.is_some() || self.selection.is_some() {
+            return None;
+        }
+        let pointer = self.pointer?;
+        let current = self.monitors[pointer.monitor];
+        if self
+            .rest_bar(pointer.monitor)
+            .is_some_and(|bar| bar.hit(pointer.position).is_some())
+        {
+            return None;
+        }
+        let output = self
+            .window_outputs
+            .iter()
+            .filter_map(|&out| current.view.visible_pixels(out))
+            .find(|out| out.contains(pointer.position))?;
+        let index = self.front_window(current.view, pointer.position)?;
+        let frame = self.windows[index];
+        if let Some(hover) = self.centered_hover(index, pointer.monitor) {
+            return Some(hover);
+        }
+        let part = current
+            .view
+            .visible_pixels(frame.rect)?
+            .intersection(output)?;
+        let windows = self
+            .occluders(index)
+            .filter_map(|rect| current.view.visible_pixels(rect));
+        let controls = self
+            .rest_bar(pointer.monitor)
+            .into_iter()
+            .flat_map(|bar| bar.buttons().map(|(_, rect)| rect));
+        let part = exposed_part(part, pointer.position, windows.chain(controls))?;
+        let side = ((32. * current.scale.get()).round() as u32)
+            .min(part.width())
+            .min(part.height());
+        Some(WindowHover {
+            rect: frame.rect,
+            button: SnapButton::Exposed {
+                monitor: pointer.monitor,
+                rect: centered_button(part, side, side),
+            },
+        })
+    }
+    fn occluders(&self, index: usize) -> impl Iterator<Item = PixelRect> {
+        self.windows
+            .iter()
+            .enumerate()
+            .take_while(move |(_, other)| other.stack >= self.windows[index].stack)
+            .filter(move |(i, _)| *i != index)
+            .map(|(_, other)| other.rect)
+    }
+
+    fn centered_hover(&self, index: usize, active: usize) -> Option<WindowHover> {
+        let frame = self.windows[index];
+        let middle = center(frame.rect);
+        if !self
+            .window_outputs
+            .iter()
+            .any(|r| r.contains(middle.into()))
+        {
+            return None;
+        }
+        // Prefer the active view when two outputs mirror the same capture pixels.
+        let owners =
+            std::iter::once(active).chain((0..self.monitors.len()).filter(|&i| i != active));
+        for owner in owners {
+            let MonitorView { view, scale } = self.monitors[owner];
+            if !view.source.contains(middle.into()) {
+                continue;
+            }
+            let at = view.window_point(middle).into();
+            // The resting toolbar follows the pointer onto the button's monitor.
+            if self.front_window(view, at) != Some(index)
+                || self
+                    .rest_bar(owner)
+                    .is_some_and(|bar| bar.hit(at).is_some())
+            {
+                continue;
+            }
+            let size = (32. * scale.get())
+                .min(f64::from(frame.rect.width()) * view.scale_x)
+                .min(f64::from(frame.rect.height()) * view.scale_y);
+            // Keep the whole button clickable when a front frame reaches
+            // under its edge but leaves its center exposed.
+            let size = self.occluders(index).fold(size, |size, r| {
+                let x = clear_span(middle.x, r.left(), r.right()) * view.scale_x;
+                let y = clear_span(middle.y, r.top(), r.bottom()) * view.scale_y;
+                size.min(x.max(y))
+            });
+            let button = centered_button(
+                frame.rect,
+                (size / view.scale_x).round() as u32,
+                (size / view.scale_y).round() as u32,
+            );
+            let hover = WindowHover {
+                rect: frame.rect,
+                button: SnapButton::Centered(button),
+            };
+            if hover.hit(owner, view, at) {
+                return Some(hover);
+            }
+        }
+
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        export::{decode_png, encode_annotated_png},
+        geometry::ScaleFactor,
+        image::RgbaImage,
+        overlay::Cursor,
+        toolbar::Action,
+    };
+
+    fn rect(l: u32, t: u32, r: u32, b: u32) -> PixelRect {
+        PixelRect::new(l, t, r, b).unwrap()
+    }
+
+    fn at(x: u32, y: u32) -> Point {
+        Point {
+            x: x.into(),
+            y: y.into(),
+        }
+    }
+
+    fn canvas() -> Overlay {
+        Overlay::new(View::fit((240, 240), (240, 240)).unwrap(), ScaleFactor::ONE)
+    }
+
+    #[test]
+    fn covered_center_stays_reachable_and_exports_the_whole_clipped_frame() {
+        let back = WindowFrame {
+            rect: rect(10, 10, 260, 150),
+            stack: 2,
+        };
+        let front = WindowFrame {
+            rect: rect(100, 30, 160, 130),
+            stack: 5,
+        };
+        let clipped = rect(10, 10, 240, 150);
+        for action in [None, Some(Action::Save), Some(Action::Copy)] {
+            let mut overlay = canvas().with_accept_on_select(action);
+            overlay.set_windows(vec![back, front], vec![]);
+            assert!(overlay.pointer_moved(at(13, 70)));
+            let hover = overlay.hover.unwrap();
+            assert_eq!(hover.rect, clipped);
+            for point in [at(30, 75), at(55, 80)] {
+                assert!(!overlay.pointer_moved(point));
+                assert_eq!(overlay.hover, Some(hover));
+            }
+            assert_eq!(overlay.cursor(), Cursor::Arrow);
+            overlay.press();
+            assert!(overlay.pointer_moved(at(130, 80)));
+            assert_eq!(overlay.hover.unwrap().rect, front.rect);
+            assert_eq!(overlay.release().1, None);
+            assert_eq!(overlay.crop(), None);
+
+            overlay.pointer_moved(at(55, 80));
+            overlay.press();
+            assert_eq!(overlay.release(), (true, action));
+            assert_eq!(overlay.crop(), Some(clipped));
+            assert!(overlay.hover.is_none());
+            assert_eq!(overlay.toolbar().is_some(), action.is_none());
+
+            let pixels = (0..240)
+                .flat_map(|y| {
+                    (0..240).flat_map(move |x| {
+                        [
+                            x as u8,
+                            y as u8,
+                            if front.rect.contains(at(x, y)) {
+                                255
+                            } else {
+                                0
+                            },
+                            255,
+                        ]
+                    })
+                })
+                .collect();
+            let image = RgbaImage::new(240, 240, pixels).unwrap();
+            let crop = overlay.crop();
+            let png = encode_annotated_png(&image, &overlay.into_document(), crop).unwrap();
+            assert_eq!(decode_png(&png).unwrap(), image.crop(clipped).unwrap());
+        }
+    }
+
+    #[test]
+    fn tied_front_frames_allow_manual_drag_only_in_the_overlap() {
+        let back = WindowFrame {
+            rect: rect(0, 0, 180, 180),
+            stack: 1,
+        };
+        let other = WindowFrame {
+            rect: rect(80, 40, 220, 210),
+            stack: 1,
+        };
+        let top = WindowFrame {
+            rect: rect(100, 60, 130, 100),
+            stack: 3,
+        };
+        let mut overlay = canvas();
+        overlay.set_windows(vec![top, other, back], vec![]);
+        overlay.pointer_moved(at(115, 80));
+        assert_eq!(overlay.hover.unwrap().rect, top.rect);
+        assert!(overlay.pointer_left());
+        assert!(!overlay.pointer_left());
+        overlay.release();
+        overlay.pointer_moved(at(10, 20));
+        assert_eq!(overlay.hover.unwrap().rect, back.rect);
+        overlay.pointer_moved(at(90, 110));
+        assert!(overlay.hover.is_none());
+        overlay.press();
+        overlay.pointer_moved(at(200, 150));
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(rect(90, 110, 200, 150)));
+    }
+
+    #[test]
+    fn only_a_press_on_the_visible_button_snaps() {
+        let back = WindowFrame {
+            rect: rect(0, 0, 180, 180),
+            stack: 0,
+        };
+        let front = WindowFrame {
+            rect: rect(100, 50, 160, 150),
+            stack: 1,
+        };
+        let mut overlay = canvas();
+        overlay.set_windows(vec![back, front], vec![]);
+        overlay.pointer_moved(at(20, 20));
+        overlay.press();
+        overlay.pointer_moved(at(90, 90));
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(rect(20, 20, 90, 90)));
+
+        let mut overlay = canvas();
+        overlay.set_windows(vec![back, front], vec![]);
+        overlay.pointer_moved(at(20, 20));
+        // The back window's center is exposed. Its button ends before the front frame.
+        overlay.pointer_moved(at(101, 90));
+        assert_eq!(overlay.hover.unwrap().rect, front.rect);
+        assert_eq!(overlay.cursor(), Cursor::Crosshair);
+        overlay.pointer_moved(at(90, 90));
+        assert_eq!(overlay.cursor(), Cursor::Arrow);
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(back.rect));
+    }
+
+    #[test]
+    fn resting_toolbar_keeps_its_click_and_leaves_an_exposed_snap_button() {
+        let mut overlay = canvas();
+        let (_, control) = overlay.toolbar().unwrap().buttons().next().unwrap();
+        let middle = center(control);
+        let (x, y) = (middle.x as u32, middle.y as u32);
+        let frame = WindowFrame {
+            rect: rect(x - 75, y - 36, x + 75, y + 36),
+            stack: 0,
+        };
+        overlay.set_windows(vec![frame], vec![]);
+        overlay.pointer_moved(at(x - 68, y));
+        let hover = overlay.hover.unwrap();
+        let [l, t, r, b] = hover.button_edges(0, overlay.view()).unwrap();
+        let target = at(((l + r) / 2) as u32, ((t + b) / 2) as u32);
+        assert!(!control.contains(target));
+        assert!(!overlay.pointer_moved(target));
+        overlay.press();
+        overlay.lose_focus(0);
+        overlay.release();
+        assert_eq!(overlay.crop(), None);
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(frame.rect));
+
+        let mut overlay = canvas();
+        overlay.set_windows(vec![frame], vec![]);
+        overlay.pointer_moved(middle.into());
+        overlay.press();
+        assert_eq!(overlay.release().1, Some(Action::Copy));
+        assert_eq!(overlay.crop(), Some(rect(0, 0, 240, 240)));
+    }
+
+    #[test]
+    fn display_gap_places_the_button_on_the_hovered_output_even_in_a_fitted_overview() {
+        let capture = (300, 160);
+        let left = rect(0, 0, 100, 160);
+        let right = rect(160, 0, 300, 160);
+        let frame = WindowFrame {
+            rect: rect(20, 20, 240, 120),
+            stack: 0,
+        };
+        let mut overlay = Overlay::new_monitors(vec![
+            (
+                View::slice(capture, left, (50, 80)).unwrap(),
+                ScaleFactor::ONE,
+            ),
+            (
+                View::slice(capture, right, (140, 160)).unwrap(),
+                ScaleFactor::ONE,
+            ),
+        ])
+        .unwrap()
+        .with_accept_on_select(Some(Action::Copy));
+        overlay.set_windows(vec![frame], vec![left, right]);
+        // The last physical pixel is on the left output even though a drag
+        // there uses the exclusive edge as its endpoint.
+        assert!(overlay.pointer_moved_at(0, at(49, 16)));
+        let hover = overlay.hover.unwrap();
+        assert_eq!(hover.rect, frame.rect);
+        assert_eq!(hover.button_edges(1, overlay.view_at(1)), None);
+        assert!(!overlay.pointer_moved_at(0, at(30, 35)));
+        overlay.press();
+        assert!(overlay.pointer_left_at(0));
+        overlay.release();
+        assert_eq!(overlay.crop(), None);
+
+        overlay.collapse(
+            View::fit(capture, (150, 150)).unwrap(),
+            ScaleFactor::ONE,
+            false,
+        );
+        overlay.pointer_moved(at(65, 65));
+        assert!(overlay.hover.is_none());
+        overlay.pointer_moved(at(45, 10));
+        assert!(overlay.hover.is_none());
+        overlay.pointer_moved(at(90, 60));
+        let hover = overlay.hover.unwrap();
+        assert_eq!(hover.rect, frame.rect);
+        assert!(!overlay.pointer_moved(at(100, 70)));
+        overlay.press();
+        assert_eq!(overlay.release().1, Some(Action::Copy));
+        assert_eq!(overlay.crop(), Some(frame.rect));
+    }
+}

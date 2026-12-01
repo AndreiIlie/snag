@@ -90,9 +90,7 @@ impl View {
         }
     }
 
-    /// The window pixels showing `rect`, or None when this view shows none of it.
-    pub fn window_rect(self, rect: PixelRect) -> Option<PixelRect> {
-        let rect = rect.intersection(self.source)?;
+    pub(crate) fn window_edges(self, rect: PixelRect) -> [i64; 4] {
         let start = self.window_point(PixelPoint {
             x: rect.left().into(),
             y: rect.top().into(),
@@ -101,14 +99,26 @@ impl View {
             x: rect.right().into(),
             y: rect.bottom().into(),
         });
+        [start.x, start.y, end.x, end.y]
+    }
+
+    /// The pixels occupied by the projection. A subpixel window may disappear.
+    pub(crate) fn visible_pixels(self, rect: PixelRect) -> Option<PixelRect> {
+        let [left, top, right, bottom] = self.window_edges(rect.intersection(self.source)?);
+        PixelRect::new(left as u32, top as u32, right as u32, bottom as u32)
+    }
+
+    /// The window pixels showing `rect`, with at least one pixel per selected axis.
+    pub fn window_rect(self, rect: PixelRect) -> Option<PixelRect> {
+        let [left, top, right, bottom] = self.window_edges(rect.intersection(self.source)?);
         let b = self.bounds;
-        let left = (start.x as u32).clamp(b.left(), b.right() - 1);
-        let top = (start.y as u32).clamp(b.top(), b.bottom() - 1);
+        let left = (left as u32).clamp(b.left(), b.right() - 1);
+        let top = (top as u32).clamp(b.top(), b.bottom() - 1);
         PixelRect::new(
             left,
             top,
-            (end.x as u32).clamp(left + 1, b.right()),
-            (end.y as u32).clamp(top + 1, b.bottom()),
+            (right as u32).clamp(left + 1, b.right()),
+            (bottom as u32).clamp(top + 1, b.bottom()),
         )
     }
 }
