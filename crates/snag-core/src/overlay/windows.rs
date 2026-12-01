@@ -1,6 +1,6 @@
 mod gap;
 
-use super::{Drag, MonitorView, Overlay};
+use super::{MonitorView, Overlay};
 use crate::{
     geometry::{PixelPoint, PixelRect, Point},
     toolbar::Toolbar,
@@ -196,21 +196,11 @@ fn exposed_part(
 }
 
 impl Overlay {
+    /// Snapshot the decorations without a crop, including while a drag hides them.
     pub fn resting_state(&self) -> Option<RestingState> {
-        (self.selection.is_none() && self.drag.is_none()).then_some(RestingState {
+        self.selection.is_none().then_some(RestingState {
             hover: self.hover,
-            bar_monitor: Some(self.active),
-        })
-    }
-
-    /// The bar and window hover are both hidden during an empty accept-on-select drag.
-    pub fn resting_state_before_release(&self) -> Option<RestingState> {
-        (self.accept_on_select.is_some()
-            && self.selection.is_none()
-            && matches!(self.drag, Some((_, _, Drag::New(_)))))
-        .then_some(RestingState {
-            hover: None,
-            bar_monitor: None,
+            bar_monitor: self.drag.is_none().then_some(self.active),
         })
     }
 
@@ -718,8 +708,9 @@ mod tests {
         assert_eq!(changed(&overlay, before), [true, true, false]);
         // Moving through empty space on the third display moves the resting toolbar.
         assert_eq!(move_to(&mut overlay, 2, 100.), [true, false, true]);
-        overlay.press();
-        assert!(overlay.resting_state().is_none());
+        let before = overlay.resting_state().unwrap();
+        assert!(overlay.press());
+        assert_eq!(changed(&overlay, before), [false, false, true]);
     }
 
     #[test]
@@ -732,8 +723,11 @@ mod tests {
             )
         });
         let window = WindowFrame {
-            rect: rect(250, 20, 450, 100),
+            rect: rect(80, 20, 450, 100),
             stack: 0.into(),
+        };
+        let changed = |model: &Overlay, before: Option<RestingState>| {
+            [0, 1].map(|i| before.is_none_or(|before| model.resting_changed_on(before, i)))
         };
         for (frames, redraws) in [(vec![], [false, true]), (vec![window], [true, true])] {
             let mut overlay = Overlay::new_monitors(monitors.into())
@@ -742,14 +736,16 @@ mod tests {
             overlay.set_windows(frames, vec![]);
             overlay.pointer_moved_at(0, at(100, 50));
             assert!(overlay.press());
-            overlay.pointer_moved_on(0, 1, at(50, 50));
+            for (point, has_crop) in [(at(50, 80), true), (at(50, 50), false)] {
+                let before = overlay.resting_state();
+                assert!(overlay.pointer_moved_on(0, 1, point));
+                assert_eq!(overlay.crop().is_some(), has_crop);
+                assert_eq!(changed(&overlay, before), [true, true]);
+            }
 
-            let before = overlay.resting_state_before_release().unwrap();
+            let before = overlay.resting_state();
             assert_eq!(overlay.release(), (true, None));
-            assert_eq!(
-                [0, 1].map(|i| overlay.resting_changed_on(before, i)),
-                redraws
-            );
+            assert_eq!(changed(&overlay, before), redraws);
         }
     }
 
