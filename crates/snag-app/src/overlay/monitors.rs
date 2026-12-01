@@ -33,6 +33,7 @@ pub(super) struct Layout {
     pub monitors: Vec<(MonitorHandle, MonitorRegion)>,
     pub overview_can_capture_monitor: bool,
     pub transform: Option<CaptureTransform>,
+    pub logical_outputs: Vec<LogicalMonitor>,
     pub slices: Vec<PixelRect>,
 }
 
@@ -57,6 +58,7 @@ pub(super) fn monitor_layout(
             overview_can_capture_monitor: single || monitors.len() == 1,
             monitors,
             transform,
+            logical_outputs: logical.unwrap_or_default(),
             slices: mapped.into_iter().map(|m| m.slice).collect(),
         }
     } else {
@@ -66,6 +68,7 @@ pub(super) fn monitor_layout(
             slices: Vec::new(),
             monitors: Vec::new(),
             transform: None,
+            logical_outputs: Vec::new(),
         })
     }
 }
@@ -137,6 +140,7 @@ fn x11_layout(handles: &[MonitorHandle], capture: (u32, u32), single: bool) -> O
         slices,
         monitors: placed,
         transform: Some(CaptureTransform::root_pixels(capture)),
+        logical_outputs: Vec::new(),
     })
 }
 

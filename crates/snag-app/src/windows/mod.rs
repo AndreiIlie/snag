@@ -8,7 +8,7 @@ mod x11;
 use crate::session::Session;
 use snag_core::{
     geometry::{PixelPoint, Point},
-    monitor::CaptureTransform,
+    monitor::{CaptureTransform, LogicalMonitor},
     overlay::{WindowFrame, WindowStack},
 };
 use std::{
@@ -103,12 +103,12 @@ impl Provider {
         sockets.next().is_none().then_some(provider)
     }
 
-    fn read(self, deadline: Instant) -> Option<Vec<NativeFrame>> {
+    fn read(self, deadline: Instant, outputs: &[LogicalMonitor]) -> Option<Vec<NativeFrame>> {
         match self {
             Self::X11 => x11::read(deadline),
             Self::Sway => sway::read(deadline),
             Self::Hyprland => hyprland::read(deadline),
-            Self::Niri => niri::read(deadline),
+            Self::Niri => niri::read(deadline, outputs),
             Self::Gnome => gnome::read(deadline),
         }
     }
@@ -137,6 +137,7 @@ pub(super) fn bounded<T: Send + 'static>(
 pub(super) fn snapshot(
     session: Session,
     transform: CaptureTransform,
+    outputs: Vec<LogicalMonitor>,
     deadline: Instant,
 ) -> Vec<(WindowFrame, PixelPoint)> {
     let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
@@ -144,7 +145,7 @@ pub(super) fn snapshot(
         env::var_os(key).is_some_and(|value| !value.is_empty())
     });
     provider
-        .and_then(|provider| bounded(deadline, move || provider.read(deadline)))
+        .and_then(|provider| bounded(deadline, move || provider.read(deadline, &outputs)))
         .unwrap_or_default()
         .into_iter()
         .filter_map(|frame| frame.mapped(transform))

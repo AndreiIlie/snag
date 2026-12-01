@@ -101,7 +101,7 @@ impl App<'_> {
             .transform
             .filter(|_| same_session)
             .map_or_else(Vec::new, |transform| {
-                windows::snapshot(self.session, transform, deadline)
+                windows::snapshot(self.session, transform, layout.logical_outputs, deadline)
             });
         if layout.monitors.len() <= 1 || self.open_monitors(events, &layout.monitors).is_err() {
             self.open_overview(events, layout.overview_can_capture_monitor)?;
