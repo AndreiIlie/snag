@@ -1,9 +1,13 @@
+mod gap;
+
 use super::{MonitorView, Overlay};
 use crate::{
     geometry::{PixelPoint, PixelRect, Point},
     toolbar::Toolbar,
     view::View,
 };
+pub use gap::GapPane;
+use gap::{clear_path, gap_free_part, pixel_at};
 use std::cmp::Ordering;
 
 /// Higher layers paint in front. Within a layer a compositor can report paint
@@ -234,11 +238,23 @@ impl Overlay {
     /// rectangle has already been clipped to the capture or an output.
     pub fn set_windows_with_centers(
         &mut self,
+        windows: Vec<(WindowFrame, PixelPoint)>,
+        outputs: Vec<PixelRect>,
+    ) {
+        self.set_windows_with_gaps(windows, Vec::new(), outputs);
+    }
+
+    /// Install fixed targets and panes whose possible positions can obscure them.
+    pub fn set_windows_with_gaps(
+        &mut self,
         mut windows: Vec<(WindowFrame, PixelPoint)>,
+        mut panes: Vec<GapPane>,
         outputs: Vec<PixelRect>,
     ) {
         let (w, h) = self.capture();
         let image = PixelRect::new(0, 0, w, h).unwrap();
+        panes.retain_mut(|pane| pane.clip_to(image));
+        self.gap_panes = panes;
         windows.retain_mut(|(window, _)| {
             let Some(rect) = window.rect.intersection(image) else {
                 return false;
@@ -287,15 +303,22 @@ impl Overlay {
             .iter()
             .take_while(|(window, _)| window.stack.alternate_max >= stack.layer)
             .any(|(window, _)| window.stack.may_cover(stack) && hits(window));
-        (!ambiguous).then_some(index)
+        if ambiguous || (!self.gap_panes.is_empty() && self.gap_covers(stack, view, pixel_at(at))) {
+            return None;
+        }
+        Some(index)
     }
 
     pub(super) fn refresh_hover(&mut self) -> bool {
-        let next = self.hover_at_pointer();
+        self.refresh_hover_after_move(None)
+    }
+
+    pub(super) fn refresh_hover_after_move(&mut self, previous: Option<Point>) -> bool {
+        let next = self.hover_at_pointer(previous);
         std::mem::replace(&mut self.hover, next) != next
     }
 
-    fn hover_at_pointer(&self) -> Option<WindowHover> {
+    fn hover_at_pointer(&self, previous: Option<Point>) -> Option<WindowHover> {
         if self.windows.is_empty() || self.drag.is_some() || self.selection.is_some() {
             return None;
         }
@@ -326,7 +349,23 @@ impl Overlay {
             .rest_bar(pointer.monitor)
             .into_iter()
             .flat_map(|bar| bar.buttons().map(|(_, rect)| rect));
-        let part = exposed_part(part, pointer.position, windows.chain(controls))?;
+        let mut part = exposed_part(part, pointer.position, windows.chain(controls))?;
+        if !self.gap_panes.is_empty() && self.gap_covers(frame.stack, current.view, part) {
+            let covered = |rect| self.gap_covers(frame.stack, current.view, rect);
+            // Retracing the pointer path reaches the previous button. Keep it
+            // while motion stays in this unobstructed part of the frame.
+            if let (Some(hover), Some(from)) = (self.hover, previous)
+                && hover.rect == frame.rect
+                && let SnapButton::Exposed { monitor, rect } = hover.button
+                && monitor == pointer.monitor
+                && part.intersection(rect) == Some(rect)
+                && part.contains(from)
+                && (rect.contains(pointer.position) || clear_path(from, pointer.position, covered))
+            {
+                return Some(hover);
+            }
+            part = gap_free_part(part, pointer.position, covered);
+        }
         let side = ((32. * current.scale.get()).round() as u32)
             .min(part.width())
             .min(part.height());
@@ -346,6 +385,14 @@ impl Overlay {
             .take_while(move |(_, (other, _))| other.stack.alternate_max >= stack.layer)
             .filter(move |(i, (other, _))| *i != index && other.stack.may_cover(stack))
             .map(|(_, (other, _))| other.rect)
+    }
+
+    fn gap_covers(&self, stack: WindowStack, view: View, area: PixelRect) -> bool {
+        view.sampled_pixels(area).is_some_and(|samples| {
+            self.gap_panes
+                .iter()
+                .any(|pane| pane.stack.may_cover(stack) && pane.intersects(samples))
+        })
     }
 
     fn centered_hover(&self, index: usize, active: usize) -> Option<WindowHover> {
@@ -397,27 +444,46 @@ impl Overlay {
                 .min(f64::from(frame.rect.height()) * view.scale_y);
             // Keep the whole button clickable when a front frame reaches
             // under its edge but leaves its center exposed.
-            let size = self.occluders(index).fold(size, |size, r| {
+            let mut size = self.occluders(index).fold(size, |size, r| {
                 let x = clear_span(middle.x, r.left(), r.right()) * view.scale_x;
                 let y = clear_span(middle.y, r.top(), r.bottom()) * view.scale_y;
                 size.min(x.max(y))
             });
-            let width = ((size / view.scale_x).round() as i64).max(1);
-            let height = ((size / view.scale_y).round() as i64).max(1);
-            let start = PixelPoint {
-                x: middle.x - width / 2,
-                y: middle.y - height / 2,
-            };
-            let end = PixelPoint {
-                x: start.x + width,
-                y: start.y + height,
-            };
-            let hover = WindowHover {
-                rect: frame.rect,
-                button: SnapButton::Centered { start, end },
-            };
-            if hover.hit(owner, view, at) {
-                return Some(hover);
+            loop {
+                let width = ((size / view.scale_x).round() as i64).max(1);
+                let height = ((size / view.scale_y).round() as i64).max(1);
+                let start = PixelPoint {
+                    x: middle.x - width / 2,
+                    y: middle.y - height / 2,
+                };
+                let end = PixelPoint {
+                    x: start.x + width,
+                    y: start.y + height,
+                };
+                let hover = WindowHover {
+                    rect: frame.rect,
+                    button: SnapButton::Centered { start, end },
+                };
+                if !hover.hit(owner, view, at) {
+                    break;
+                }
+                if self.gap_panes.is_empty() {
+                    return Some(hover);
+                }
+                let (w, h) = self.capture();
+                let button =
+                    PixelRect::from_drag(start, end, w, h).and_then(|r| r.intersection(frame.rect));
+                if !button.is_some_and(|rect| {
+                    self.gap_panes
+                        .iter()
+                        .any(|pane| pane.stack.may_cover(frame.stack) && pane.intersects(rect))
+                }) {
+                    return Some(hover);
+                }
+                if size <= 1. {
+                    break;
+                }
+                size = (size / 2.).max(1.);
             }
             // An exposed sliver can project to just this one clickable pixel.
             return Some(WindowHover {
@@ -457,6 +523,114 @@ mod tests {
 
     fn canvas() -> Overlay {
         Overlay::new(View::fit((240, 240), (240, 240)).unwrap(), ScaleFactor::ONE)
+    }
+
+    #[test]
+    fn diagonal_gap_occlusion_stays_compact_and_the_exposed_button_stays_put() {
+        use crate::monitor::CaptureTransform;
+        let size = (7680, 2160);
+        let outputs = [rect(0, 0, 3840, 2160), rect(3840, 0, 7680, 2160)];
+        let mut overlay = Overlay::new_monitors(
+            outputs
+                .map(|r| {
+                    (
+                        View::slice(size, r, (3840, 2160)).unwrap(),
+                        ScaleFactor::ONE,
+                    )
+                })
+                .into(),
+        )
+        .unwrap();
+        let tile = outputs[1];
+        let raised = rect(4900, 215, 4940, 255);
+        let fixed = [(tile, 0), (raised, 2)].map(|(rect, layer)| {
+            (
+                WindowFrame {
+                    rect,
+                    stack: layer.into(),
+                },
+                center(rect),
+            )
+        });
+        let pane = |x, y, steps| {
+            GapPane::new(
+                CaptureTransform::root_pixels(size),
+                at(x, y),
+                (16., 16.),
+                steps,
+                1.into(),
+            )
+            .unwrap()
+        };
+        overlay.set_windows_with_gaps(
+            fixed.into(),
+            vec![pane(4680, 0, (1, 1)), pane(4700, 2100, (1, 0))],
+            outputs.into(),
+        );
+        assert_eq!((overlay.windows.len(), overlay.gap_panes.len()), (2, 2));
+        // At gap 1,080 the diagonal pane covers the tile's center.
+        overlay.pointer_moved_at(1, at(1920, 1080));
+        assert!(overlay.hover.is_none());
+        // A known frame above the possible pane still wins.
+        overlay.pointer_moved_at(1, at(4920 - 3840, 235));
+        assert_eq!(overlay.hover.unwrap().rect, raised);
+        // Follow the exposed boundary outside both the possible pane and the
+        // raised frame, one pixel per event. No display needs repainting.
+        let start = at(5000 - 3840, 300);
+        overlay.pointer_moved_at(1, start);
+        let hover = overlay.hover.unwrap();
+        assert_eq!(hover.rect, tile);
+        for d in 1..=100 {
+            let before = overlay.resting_state().unwrap();
+            assert!(!overlay.pointer_moved_at(1, at(5000 - 3840 + d, 300 + d)));
+            assert!(!(0..2).any(|i| overlay.resting_changed_on(before, i)));
+        }
+        let [l, t, r, b] = hover.button_edges(1, overlay.view_at(1)).unwrap();
+        overlay.pointer_moved_at(1, at(((l + r) / 2) as u32, ((t + b) / 2) as u32));
+        assert_eq!(overlay.cursor_at(1), Cursor::Arrow);
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(tile));
+    }
+
+    #[test]
+    fn center_between_possible_positions_keeps_a_clickable_button() {
+        use crate::monitor::CaptureTransform;
+        let mut overlay = canvas();
+        let tile = rect(0, 0, 180, 180);
+        let pane = GapPane::new(
+            CaptureTransform::root_pixels((240, 240)),
+            at(3, 5),
+            (2., 2.),
+            (8, 8),
+            1.into(),
+        )
+        .unwrap();
+        overlay.set_windows_with_gaps(
+            vec![(
+                WindowFrame {
+                    rect: tile,
+                    stack: 0.into(),
+                },
+                center(tile),
+            )],
+            vec![pane],
+            vec![],
+        );
+        overlay.pointer_moved(at(91, 93));
+        assert!(overlay.hover.is_none());
+        overlay.pointer_moved(at(90, 90));
+        assert_eq!(overlay.cursor(), Cursor::Arrow);
+        let [l, t, r, b] = overlay
+            .hover
+            .unwrap()
+            .button_edges(0, overlay.view())
+            .unwrap();
+        assert_eq!(((l + r) / 2, (t + b) / 2), (90, 90));
+        assert!(!pane.intersects(rect(l as u32, t as u32, r as u32, b as u32)));
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(tile));
     }
 
     #[test]

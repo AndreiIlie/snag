@@ -2,7 +2,7 @@ mod text;
 mod windows;
 
 use windows::WindowHover;
-pub use windows::{RestingState, WindowFrame, WindowStack};
+pub use windows::{GapPane, RestingState, WindowFrame, WindowStack};
 
 use crate::{
     annotation::{Annotation, Document, Edit, Style, Tool},
@@ -63,6 +63,7 @@ pub struct Overlay {
     drag: Option<(usize, PixelPoint, Drag)>,
     pressed_button: Option<(usize, Control)>,
     windows: Vec<(WindowFrame, PixelPoint)>,
+    gap_panes: Vec<GapPane>,
     window_outputs: Vec<PixelRect>,
     pub(crate) hover: Option<WindowHover>,
     tool: Option<Tool>,
@@ -108,6 +109,7 @@ impl Overlay {
             drag: None,
             pressed_button: None,
             windows: Vec::new(),
+            gap_panes: Vec::new(),
             window_outputs: Vec::new(),
             hover: None,
             tool: None,
@@ -351,12 +353,16 @@ impl Overlay {
             if !inside {
                 return self.pointer_left_at(window);
             }
-            if self.pointer.replace(pointer) == Some(pointer) {
+            let previous = self.pointer.replace(pointer);
+            if previous == Some(pointer) {
                 return false;
             }
             // The resting bar and the toolbar's owner follow the active monitor.
             let moved_monitor = std::mem::replace(&mut self.active, monitor) != monitor;
-            return self.refresh_hover() || moved_monitor;
+            let from = previous
+                .filter(|p| p.monitor == monitor)
+                .map(|p| p.position);
+            return self.refresh_hover_after_move(from) || moved_monitor;
         };
         if inside {
             if self.pointer.replace(pointer) == Some(pointer) {
