@@ -1,6 +1,6 @@
 mod gap;
 
-use super::{MonitorView, Overlay};
+use super::{Drag, MonitorView, Overlay};
 use crate::{
     geometry::{PixelPoint, PixelRect, Point},
     toolbar::Toolbar,
@@ -97,11 +97,11 @@ pub(crate) struct WindowHover {
     button: SnapButton,
 }
 
-/// The decorations that can change on pointer motion before a crop is drawn.
+/// The window hover and resting bar before a crop is drawn.
 #[derive(Clone, Copy)]
 pub struct RestingState {
     hover: Option<WindowHover>,
-    active: usize,
+    bar_monitor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,14 +199,27 @@ impl Overlay {
     pub fn resting_state(&self) -> Option<RestingState> {
         (self.selection.is_none() && self.drag.is_none()).then_some(RestingState {
             hover: self.hover,
-            active: self.active,
+            bar_monitor: Some(self.active),
         })
     }
 
-    /// Compare the visible outline, button and resting toolbar on one unchanged view.
+    /// The bar and window hover are both hidden during an empty accept-on-select drag.
+    pub fn resting_state_before_release(&self) -> Option<RestingState> {
+        (self.accept_on_select.is_some()
+            && self.selection.is_none()
+            && matches!(self.drag, Some((_, _, Drag::New(_)))))
+        .then_some(RestingState {
+            hover: None,
+            bar_monitor: None,
+        })
+    }
+
+    /// Compare visible decorations on one view. A shared crop redraws every view.
     pub fn resting_changed_on(&self, before: RestingState, monitor: usize) -> bool {
-        if before.active != self.active
-            && (monitor == before.active || monitor == self.active)
+        let Some(after) = self.resting_state() else {
+            return true;
+        };
+        if (before.bar_monitor == Some(monitor)) != (after.bar_monitor == Some(monitor))
             && self.rest_bar(monitor).is_some()
         {
             return true;
@@ -221,7 +234,7 @@ impl Overlay {
             let button = hover.and_then(|h| h.button_edges(monitor, view));
             (outline, button)
         };
-        before.hover != self.hover && decorations(before.hover) != decorations(self.hover)
+        before.hover != after.hover && decorations(before.hover) != decorations(after.hover)
     }
 
     /// Install the frozen frames and any known display slices, in capture pixels.
@@ -707,6 +720,37 @@ mod tests {
         assert_eq!(move_to(&mut overlay, 2, 100.), [true, false, true]);
         overlay.press();
         assert!(overlay.resting_state().is_none());
+    }
+
+    #[test]
+    fn accept_on_select_empty_release_redraws_views_with_restored_decorations() {
+        let capture = (600, 300);
+        let monitors = [rect(0, 0, 300, 300), rect(300, 0, 600, 300)].map(|source| {
+            (
+                View::slice(capture, source, (300, 300)).unwrap(),
+                ScaleFactor::ONE,
+            )
+        });
+        let window = WindowFrame {
+            rect: rect(250, 20, 450, 100),
+            stack: 0.into(),
+        };
+        for (frames, redraws) in [(vec![], [false, true]), (vec![window], [true, true])] {
+            let mut overlay = Overlay::new_monitors(monitors.into())
+                .unwrap()
+                .with_accept_on_select(Some(Action::Copy));
+            overlay.set_windows(frames, vec![]);
+            overlay.pointer_moved_at(0, at(100, 50));
+            assert!(overlay.press());
+            overlay.pointer_moved_on(0, 1, at(50, 50));
+
+            let before = overlay.resting_state_before_release().unwrap();
+            assert_eq!(overlay.release(), (true, None));
+            assert_eq!(
+                [0, 1].map(|i| overlay.resting_changed_on(before, i)),
+                redraws
+            );
+        }
     }
 
     #[test]

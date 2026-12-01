@@ -725,6 +725,7 @@ mod tests {
         overlay.pointer_moved_at(1, at(500, 300));
         overlay.lose_focus(0);
         overlay.focus_monitor(1);
+        assert!(overlay.resting_state_before_release().is_none());
         assert_eq!(overlay.release(), (false, Some(Action::Copy)));
         assert_eq!(overlay.crop(), Some(rect(500, 100, 2000, 600)));
         assert!(overlay.toolbar_at(1).is_none());

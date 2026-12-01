@@ -394,15 +394,15 @@ mod tests {
             let mut frame = vec![0; (width * height * 4) as usize];
             render_overlay_for(&mut backdrop, &overlay, monitor, &mut frame).unwrap();
             let pixel = |x, y| frame.as_chunks::<4>().0[(y * width + x) as usize];
-            let (border, seam, icon) = if monitor == 0 {
-                ((40, 20), (99, 23), (95, 40))
+            let (border, seam, button, glyph) = if monitor == 0 {
+                ((40, 20), (99, 23), (95, 40), (96, 54))
             } else {
-                ((15, 10), (0, 11), (2, 20))
+                ((15, 10), (0, 11), (2, 20), (2, 27))
             };
             assert_eq!(pixel(border.0, border.1), BORDER);
             assert_eq!(pixel(seam.0, seam.1), [100, 100, 100, 255]);
-            assert_eq!(pixel(icon.0, icon.1), [33, 37, 43, 255]);
-            assert!(frame.as_chunks::<4>().0.contains(&[255, 255, 255, 255]));
+            assert_eq!(pixel(button.0, button.1), [33, 37, 43, 255]);
+            assert_eq!(pixel(glyph.0, glyph.1), [255, 255, 255, 255]);
         }
         // The same centered button owns both sides of the seam during a grab.
         overlay.pointer_moved_at(0, Point { x: 99., y: 60. });
