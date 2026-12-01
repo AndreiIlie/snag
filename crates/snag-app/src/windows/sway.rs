@@ -2,40 +2,64 @@ mod fullscreen;
 
 use super::{NativeFrame, WindowStack, socket::Reply};
 use fullscreen::{Fullscreen, WindowProperties};
-use serde::Deserialize;
-use std::{env, io::Read, path::Path, time::Instant};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{cell::LazyCell, env, io::Read, path::Path, time::Instant};
 
 const GET_TREE: u32 = 4;
+const GET_SEATS: u32 = 101;
 // Sway disconnects an IPC client when its write buffer would exceed 4 MB.
-const MAX_TREE_BYTES: usize = 4_000_000;
+const MAX_REPLY_BYTES: usize = 4_000_000;
 
 pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
     let path = env::var_os("SWAYSOCK")?;
-    let mut request = *b"i3-ipc\0\0\0\0\0\0\0\0";
-    request[10..].copy_from_slice(&GET_TREE.to_ne_bytes());
-    let reply = Reply::request(Path::new(&path), &request, deadline).ok()?;
-    read_tree(reply)
+    read_from(Path::new(&path), deadline)
 }
 
-fn read_tree(mut reply: impl Read) -> Option<Vec<NativeFrame>> {
+fn read_from(path: &Path, deadline: Instant) -> Option<Vec<NativeFrame>> {
+    let tree = query(path, GET_TREE, deadline)?;
+    // GET_TREE's focus order is for seat0. Only tab/stack recovery needs to
+    // check the seats. Leave time to return the other frames if that read stalls.
+    let single_seat = LazyCell::new(|| {
+        #[derive(Deserialize)]
+        struct Seat {
+            name: String,
+        }
+        let now = Instant::now();
+        let seat_deadline = now + deadline.saturating_duration_since(now) / 2;
+        query::<Vec<Seat>>(path, GET_SEATS, seat_deadline)
+            .is_some_and(|seats| matches!(seats.as_slice(), [seat] if seat.name == "seat0"))
+    });
+    frames(tree, &|| *single_seat)
+}
+
+fn query<T: DeserializeOwned>(path: &Path, command: u32, deadline: Instant) -> Option<T> {
+    let mut request = *b"i3-ipc\0\0\0\0\0\0\0\0";
+    request[10..].copy_from_slice(&command.to_ne_bytes());
+    read_reply(Reply::request(path, &request, deadline).ok()?, command)
+}
+
+fn read_reply<T: DeserializeOwned>(mut reply: impl Read, command: u32) -> Option<T> {
     let mut header = [0; 14];
     reply.read_exact(&mut header).ok()?;
-    if &header[..6] != b"i3-ipc" || header[10..] != GET_TREE.to_ne_bytes() {
+    if &header[..6] != b"i3-ipc" || header[10..] != command.to_ne_bytes() {
         return None;
     }
     let length = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
-    if length > MAX_TREE_BYTES {
+    if length > MAX_REPLY_BYTES {
         return None;
     }
     let mut body = vec![0; length];
     reply.read_exact(&mut body).ok()?;
-    frames(serde_json::from_slice(&body).ok()?)
+    serde_json::from_slice(&body).ok()
 }
 
 #[derive(Deserialize)]
 struct Node {
     #[serde(rename = "type")]
     kind: String,
+    id: Option<i64>,
+    #[serde(default)]
+    focus: Vec<i64>,
     name: Option<String>,
     current_workspace: Option<String>,
     #[serde(default)]
@@ -85,20 +109,90 @@ impl Node {
             })
     }
 
+    fn frame(&self, stack: WindowStack, bars: usize) -> Option<NativeFrame> {
+        let r = self.rect.as_ref()?;
+        let title = f64::from(self.deco_rect.as_ref()?.height) * bars as f64;
+        let height = f64::from(r.height) + title;
+        (r.width > 0 && height > 0.).then(|| NativeFrame {
+            original_center: None,
+            x: r.x.into(),
+            y: f64::from(r.y) - title,
+            width: r.width.into(),
+            height,
+            stack,
+        })
+    }
+
+    // GET_TREE removes every sibling titlebar from a stacked container's rect.
+    fn titlebars(&self, children: usize) -> usize {
+        if self.layout.as_deref() == Some("stacked") {
+            children
+        } else {
+            1
+        }
+    }
+
+    fn has_visible_view(&self) -> bool {
+        self.visible == Some(true) || self.nodes.iter().any(Node::has_visible_view)
+    }
+
+    fn active_tab(&self, single_seat: &dyn Fn() -> bool) -> Option<&Node> {
+        let mut visible = self.nodes.iter().filter(|n| n.has_visible_view());
+        let child = if let Some(first) = visible.next() {
+            visible.next().is_none().then_some(first)?
+        } else {
+            let id = *self.focus.first()?;
+            self.nodes.iter().find(|child| child.id == Some(id))?
+        };
+        single_seat().then_some(child)
+    }
+
+    // The local fullscreen view masks GET_TREE visibility for this whole float.
+    // Its scene node still draws the laid-out children in the float's own order.
+    fn floating_split_frames(
+        &self,
+        stack: WindowStack,
+        bars: usize,
+        single_seat: &dyn Fn() -> bool,
+        out: &mut Vec<NativeFrame>,
+    ) -> Option<()> {
+        if self.visible.is_some() {
+            out.push(self.frame(stack, bars)?);
+            return Some(());
+        }
+        let children = match self.layout.as_deref() {
+            Some("splith" | "splitv") => Some(self.nodes.as_slice()),
+            Some("tabbed" | "stacked") => self.active_tab(single_seat).map(std::slice::from_ref),
+            _ => None,
+        };
+        let (children, stack) = match children {
+            Some(children) => (children, stack),
+            None => {
+                let blocker = stack.possibly_hidden();
+                if let Some(frame) = self.frame(blocker, bars) {
+                    out.push(frame);
+                    return Some(());
+                }
+                (self.nodes.as_slice(), blocker)
+            }
+        };
+        let bars = self.titlebars(self.nodes.len());
+        for child in children {
+            child.floating_split_frames(stack, bars, single_seat, out)?;
+        }
+        Some(())
+    }
+
     fn children(
         &self,
         stack: WindowStack,
         workspace: usize,
         fullscreen: &Fullscreen,
+        single_seat: &dyn Fn() -> bool,
         out: &mut Vec<NativeFrame>,
     ) -> Option<()> {
         for (floating, children) in [(false, &self.nodes), (true, &self.floating_nodes)] {
-            // GET_TREE removes every sibling titlebar from a stacked container's rect.
-            let bars = if self.layout.as_deref() == Some("stacked") {
-                children.len()
-            } else {
-                1
-            };
+            let bars = self.titlebars(children.len());
             for (index, child) in children.iter().enumerate() {
                 if child.visible == Some(false)
                     && !(floating && self.kind == "workspace" && child.fullscreen_mode == 0)
@@ -116,26 +210,19 @@ impl Node {
                     stack
                 };
                 match child.visible {
-                    Some(_) => {
-                        let r = child.rect.as_ref()?;
-                        let title = f64::from(child.deco_rect.as_ref()?.height) * bars as f64;
-                        let height = f64::from(r.height) + title;
-                        if r.width <= 0 || height <= 0. {
-                            return None;
-                        }
-                        out.push(NativeFrame {
-                            original_center: None,
-                            x: r.x.into(),
-                            y: f64::from(r.y) - title,
-                            width: r.width.into(),
-                            height,
-                            stack,
-                        });
-                    }
+                    Some(_) => out.push(child.frame(stack, bars)?),
                     None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
                         return None;
                     }
-                    None => child.children(stack, workspace, fullscreen, out)?,
+                    None if floating
+                        && self.kind == "workspace"
+                        && child.fullscreen_mode == 0
+                        && fullscreen.has_local_fullscreen(workspace)
+                        && child.fullscreen_descendant(1).is_none() =>
+                    {
+                        child.floating_split_frames(stack, bars, single_seat, out)?;
+                    }
+                    None => child.children(stack, workspace, fullscreen, single_seat, out)?,
                 }
             }
         }
@@ -143,14 +230,14 @@ impl Node {
     }
 }
 
-fn frames(root: Node) -> Option<Vec<NativeFrame>> {
+fn frames(root: Node, single_seat: &dyn Fn() -> bool) -> Option<Vec<NativeFrame>> {
     if root.kind != "root" {
         return None;
     }
     let mut frames = Vec::new();
     let fullscreen = Fullscreen::from_tree(&root);
     for (index, (_, workspace)) in root.workspaces().enumerate() {
-        workspace.children(0.into(), index, &fullscreen, &mut frames)?;
+        workspace.children(0.into(), index, &fullscreen, single_seat, &mut frames)?;
     }
     Some(frames)
 }
@@ -160,11 +247,19 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    fn read_tree(reply: impl Read) -> Option<Vec<NativeFrame>> {
+        frames(read_reply(reply, GET_TREE)?, &|| false)
+    }
+
     fn packet(tree: Value) -> Vec<u8> {
-        let body = serde_json::to_vec(&tree).unwrap();
+        ipc_packet(GET_TREE, tree)
+    }
+
+    fn ipc_packet(command: u32, value: Value) -> Vec<u8> {
+        let body = serde_json::to_vec(&value).unwrap();
         let mut bytes = b"i3-ipc".to_vec();
         bytes.extend((body.len() as u32).to_ne_bytes());
-        bytes.extend(GET_TREE.to_ne_bytes());
+        bytes.extend(command.to_ne_bytes());
         bytes.extend(body);
         bytes
     }
@@ -469,5 +564,133 @@ mod tests {
             select(frames, 600, 200, false),
             PixelRect::new(400, 0, 800, 400)
         );
+    }
+
+    fn floating_split_tree() -> Value {
+        let leaf = |x, y, width, height, visible| {
+            json!({"type":"con","visible":visible,
+            "rect":{"x":x,"y":y,"width":width,"height":height},"deco_rect":{"height":0}})
+        };
+        let mut fullscreen = leaf(0, 0, 400, 400, true);
+        fullscreen["fullscreen_mode"] = json!(1);
+        let split = json!({"type":"floating_con","layout":"splith",
+            "rect":{"x":50,"y":100,"width":650,"height":200},"deco_rect":{"height":0},
+            "nodes":[leaf(50,100,450,200,false),leaf(500,100,200,200,false)]});
+        // The entire split is above this earlier float on its workspace.
+        let mut lower = leaf(50, 100, 520, 200, false);
+        lower["type"] = json!("floating_con");
+        json!({"type":"root","nodes":[
+            {"type":"output","current_workspace":"left","nodes":[
+                {"type":"workspace","name":"left","nodes":[fullscreen],"floating_nodes":[lower,split]}]},
+            {"type":"output","current_workspace":"right","nodes":[
+                {"type":"workspace","name":"right","nodes":[leaf(400,0,400,400,true)]}]}
+        ]})
+    }
+
+    #[test]
+    fn floating_split_children_keep_their_parent_order_across_outputs() {
+        use snag_core::geometry::PixelRect;
+        let mut tree = floating_split_tree();
+        let frames = read_tree(&packet(tree.clone())[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 600, 200, false),
+            PixelRect::new(500, 100, 700, 300)
+        );
+        assert_eq!(
+            select(frames.clone(), 450, 200, false),
+            PixelRect::new(50, 100, 500, 300)
+        );
+        assert_eq!(
+            select(frames, 200, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+
+        tree["nodes"][0]["current_workspace"] = json!("another");
+        tree["nodes"][0]["nodes"][0]["nodes"][0]["visible"] = json!(false);
+        let frames = read_tree(&packet(tree.clone())[..]).unwrap();
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
+        );
+
+        tree["nodes"][0]["current_workspace"] = json!("left");
+        let global = &mut tree["nodes"][0]["nodes"][0]["nodes"][0];
+        global["fullscreen_mode"] = json!(2);
+        global["visible"] = json!(true);
+        global["window"] = json!(11);
+        global["rect"]["width"] = json!(800);
+        // A transient leaf cannot raise the floating split that contains it.
+        let nested = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1]["nodes"][1];
+        nested["visible"] = json!(true);
+        nested["window"] = json!(12);
+        nested["window_properties"] = json!({"transient_for":11});
+        tree["nodes"][1]["nodes"][0]["nodes"][0]["visible"] = json!(false);
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            select(frames, 400, 200, false),
+            PixelRect::new(0, 0, 800, 400)
+        );
+    }
+
+    #[test]
+    fn nested_tabs_and_stacks_use_the_active_child_or_leave_its_area_manual() {
+        use crate::tests::TempDir;
+        use rustix::net::sockopt::{Timeout, set_socket_timeout};
+        use snag_core::geometry::PixelRect;
+        use std::{io::Write, os::unix::net::UnixListener, thread, time::Duration};
+
+        for (layout, seats, manual) in [
+            ("tabbed", Some(json!([{"name":"seat0"}])), false),
+            ("stacked", Some(json!([{"name":"seat0"}])), false),
+            (
+                "tabbed",
+                Some(json!([{"name":"seat0"},{"name":"seat1"}])),
+                true,
+            ),
+            ("stacked", None, true),
+        ] {
+            let mut tree = floating_split_tree();
+            let branch = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1]["nodes"][1];
+            let mut inactive = branch.clone();
+            inactive["id"] = json!(41);
+            let mut top = branch.clone();
+            top["rect"]["height"] = json!(100);
+            let mut bottom = top.clone();
+            bottom["rect"]["y"] = json!(200);
+            *branch = json!({"type":"con","layout":layout,"rect":branch["rect"],
+                "deco_rect":{"height":0},"focus":if seats.is_some() { vec![42,41] } else { vec![] },
+                "nodes":[inactive,{"type":"con","id":42,"layout":"splitv","nodes":[top,bottom]}]});
+
+            let dir = TempDir::new();
+            let path = dir.0.join("sway.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let timeout = Duration::from_secs(2);
+            set_socket_timeout(&listener, Timeout::Recv, Some(timeout)).unwrap();
+            let server = thread::spawn(move || {
+                let replies =
+                    std::iter::once((GET_TREE, tree)).chain(seats.map(|s| (GET_SEATS, s)));
+                for (command, value) in replies {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0; 14];
+                    stream.read_exact(&mut request).unwrap();
+                    assert_eq!(&request[..10], b"i3-ipc\0\0\0\0");
+                    assert_eq!(request[10..], command.to_ne_bytes());
+                    stream.write_all(&ipc_packet(command, value)).unwrap();
+                }
+            });
+            let frames = read_from(&path, Instant::now() + timeout).unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                select(frames.clone(), 200, 200, false),
+                PixelRect::new(0, 0, 400, 400)
+            );
+            let expected = if manual {
+                PixelRect::new(600, 150, 620, 170)
+            } else {
+                PixelRect::new(500, 100, 700, 200)
+            };
+            assert_eq!(select(frames, 600, 150, manual), expected);
+        }
     }
 }

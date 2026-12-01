@@ -108,7 +108,7 @@ impl<'tree> Fullscreen<'tree> {
         let raised = WindowStack::in_workspace(TRANSIENT, workspace, order);
         // Only a view can be transient. A floating split keeps its ordinary layer.
         let Some(visible) = node.visible else {
-            return Some(ordinary);
+            return (!self.global || node.fullscreen_descendant(2).is_some()).then_some(ordinary);
         };
         if self.global {
             return visible.then_some(raised);
@@ -141,5 +141,9 @@ impl<'tree> Fullscreen<'tree> {
             (Some(true), None) => ordinary.with_alternate_layers(TRANSIENT, TRANSIENT),
             (None, _) => ordinary.with_alternate_layers(FLOATING, TRANSIENT),
         })
+    }
+
+    pub(super) fn has_local_fullscreen(&self, workspace: usize) -> bool {
+        !self.global && self.active.contains_key(&workspace)
     }
 }
