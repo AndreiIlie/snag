@@ -36,6 +36,8 @@ fn read_tree(mut reply: impl Read) -> Option<Vec<NativeFrame>> {
 struct Node {
     #[serde(rename = "type")]
     kind: String,
+    name: Option<String>,
+    current_workspace: Option<String>,
     #[serde(default)]
     nodes: Vec<Node>,
     #[serde(default)]
@@ -64,6 +66,12 @@ struct Decoration {
 }
 
 impl Node {
+    fn workspaces(&self) -> impl Iterator<Item = (&Node, &Node)> {
+        self.nodes
+            .iter()
+            .flat_map(|out| out.nodes.iter().map(move |ws| (out, ws)))
+    }
+
     fn fullscreen_descendant(&self, minimum_mode: u8) -> Option<&Node> {
         self.nodes
             .iter()
@@ -81,7 +89,6 @@ impl Node {
         &self,
         stack: WindowStack,
         workspace: usize,
-        local_fullscreen: bool,
         fullscreen: &Fullscreen,
         out: &mut Vec<NativeFrame>,
     ) -> Option<()> {
@@ -93,16 +100,23 @@ impl Node {
                 1
             };
             for (index, child) in children.iter().enumerate() {
+                if child.visible == Some(false)
+                    && !(floating && self.kind == "workspace" && child.fullscreen_mode == 0)
+                {
+                    continue;
+                }
                 let stack = if child.fullscreen_mode != 0 {
                     2.into()
                 } else if floating {
-                    fullscreen.float_stack(child, workspace, index, local_fullscreen)
+                    let Some(stack) = fullscreen.float_stack(child, workspace, index) else {
+                        continue;
+                    };
+                    stack
                 } else {
                     stack
                 };
                 match child.visible {
-                    Some(false) => continue,
-                    Some(true) => {
+                    Some(_) => {
                         let r = child.rect.as_ref()?;
                         let title = f64::from(child.deco_rect.as_ref()?.height) * bars as f64;
                         let height = f64::from(r.height) + title;
@@ -121,7 +135,7 @@ impl Node {
                     None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
                         return None;
                     }
-                    None => child.children(stack, workspace, local_fullscreen, fullscreen, out)?,
+                    None => child.children(stack, workspace, fullscreen, out)?,
                 }
             }
         }
@@ -134,18 +148,9 @@ fn frames(root: Node) -> Option<Vec<NativeFrame>> {
         return None;
     }
     let mut frames = Vec::new();
-    let global_fullscreen = root.fullscreen_descendant(2).is_some();
     let fullscreen = Fullscreen::from_tree(&root);
-    for (index, workspace) in root
-        .nodes
-        .into_iter()
-        .flat_map(|output| output.nodes)
-        .enumerate()
-    {
-        // With fullscreen active, Sway reports only transient floats as visible
-        // on this workspace (on every workspace for global fullscreen).
-        let local_fullscreen = global_fullscreen || workspace.fullscreen_descendant(1).is_some();
-        workspace.children(0.into(), index, local_fullscreen, &fullscreen, &mut frames)?;
+    for (index, (_, workspace)) in root.workspaces().enumerate() {
+        workspace.children(0.into(), index, &fullscreen, &mut frames)?;
     }
     Some(frames)
 }
@@ -264,69 +269,109 @@ mod tests {
         assert!(frames[2].stack > frames[1].stack);
     }
 
-    #[test]
-    fn cross_output_dialog_snaps_only_when_its_fullscreen_layer_is_known() {
+    fn dialog_frames(
+        x11: bool,
+        parent: Value,
+        local_visible: Option<bool>,
+        both_fullscreen: bool,
+    ) -> Vec<NativeFrame> {
+        let mut fs = json!({"type":"con","visible":true,"fullscreen_mode":1,
+                "rect":{"x":400,"y":0,"width":400,"height":400},"deco_rect":{"height":0}});
+        let mut float = json!({"type":"floating_con","visible":true,
+                "rect":{"x":140,"y":140,"width":508,"height":120},"deco_rect":{"height":0}});
+        let mut local = view(680);
+        local["rect"]["y"] = json!(300);
+        if x11 {
+            fs["window"] = json!(11);
+            fs["window_properties"] = json!({"transient_for":null});
+            float["window"] = json!(13);
+            float["window_properties"] = json!({"transient_for":parent});
+            local["window"] = json!(12);
+            local["window_properties"] = json!({"transient_for":11});
+        }
+        let local: Vec<_> = local_visible
+            .map(|visible| {
+                local["visible"] = json!(visible);
+                local
+            })
+            .into_iter()
+            .collect();
+        let mut left = json!({"type":"workspace","name":"left"});
+        let mut inactive = json!({"type":"workspace","name":"inactive"});
+        if both_fullscreen {
+            let mut other = fs.clone();
+            other["rect"]["x"] = json!(0);
+            if x11 {
+                other["window"] = json!(21);
+            }
+            left["nodes"] = json!([other]);
+            float["visible"] = json!(false);
+            // A related dialog on an inactive workspace must stay hidden even
+            // if that workspace also contains a fullscreen window.
+            other["visible"] = json!(false);
+            let mut off_workspace = float.clone();
+            off_workspace["rect"]["x"] = json!(141);
+            if x11 {
+                other["window"] = json!(31);
+                off_workspace["window"] = json!(32);
+                off_workspace["window_properties"] = json!({"transient_for":11});
+            }
+            inactive["nodes"] = json!([other]);
+            inactive["floating_nodes"] = json!([off_workspace]);
+        }
+        left["floating_nodes"] = json!([float]);
+        let tree = json!({"type":"root","nodes":[
+            {"type":"output","current_workspace":"left","nodes":[left,inactive]},
+            {"type":"output","current_workspace":"right","nodes":[{"type":"workspace","name":"right","nodes":[fs],"floating_nodes":local}]}
+        ]});
+        read_tree(&packet(tree)[..]).unwrap()
+    }
+
+    fn select(
+        frames: Vec<NativeFrame>,
+        x: u32,
+        y: u32,
+        drag: bool,
+    ) -> Option<snag_core::geometry::PixelRect> {
         use snag_core::{
             geometry::{PixelRect, Point, ScaleFactor},
             monitor::CaptureTransform,
             overlay::Overlay,
             view::View,
         };
+        let size = (800, 400);
+        let transform = CaptureTransform::root_pixels(size);
+        let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
+        overlay.set_windows_with_centers(
+            frames
+                .into_iter()
+                .map(|f| f.mapped(transform).unwrap())
+                .collect(),
+            vec![
+                PixelRect::new(0, 0, 400, 400).unwrap(),
+                PixelRect::new(400, 0, 800, 400).unwrap(),
+            ],
+        );
+        let at = |x: u32, y: u32| Point {
+            x: x.into(),
+            y: y.into(),
+        };
+        let highlighted = overlay.pointer_moved(at(x, y));
+        assert_eq!(highlighted, !drag);
+        overlay.press();
+        if drag {
+            overlay.pointer_moved(at(x + 20, y + 20));
+        }
+        overlay.release();
+        overlay.crop()
+    }
+
+    #[test]
+    fn cross_output_dialog_snaps_only_when_its_fullscreen_layer_is_known() {
+        use snag_core::geometry::PixelRect;
         let popup = PixelRect::new(140, 140, 648, 260);
         let fullscreen = PixelRect::new(400, 0, 800, 400);
-        let scene = |x11: bool, parent: Value, local_visible: Option<bool>| {
-            let mut fs = json!({"type":"con","visible":true,"fullscreen_mode":1,
-                "rect":{"x":400,"y":0,"width":400,"height":400},"deco_rect":{"height":0}});
-            let mut float = json!({"type":"floating_con","visible":true,
-                "rect":{"x":140,"y":140,"width":508,"height":120},"deco_rect":{"height":0}});
-            let mut local = view(680);
-            local["rect"]["y"] = json!(300);
-            if x11 {
-                fs["window"] = json!(11);
-                fs["window_properties"] = json!({"transient_for":null});
-                float["window"] = json!(13);
-                float["window_properties"] = json!({"transient_for":parent});
-                local["window"] = json!(12);
-                local["window_properties"] = json!({"transient_for":11});
-            }
-            let local: Vec<_> = local_visible
-                .map(|visible| {
-                    local["visible"] = json!(visible);
-                    local
-                })
-                .into_iter()
-                .collect();
-            let tree = json!({"type":"root","nodes":[
-                {"type":"output","nodes":[{"type":"workspace","floating_nodes":[float]}]},
-                {"type":"output","nodes":[{"type":"workspace","nodes":[fs],"floating_nodes":local}]}
-            ]});
-            let size = (800, 400);
-            let transform = CaptureTransform::root_pixels(size);
-            let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
-            let frames = read_tree(&packet(tree)[..]).unwrap();
-            overlay.set_windows_with_centers(
-                frames
-                    .into_iter()
-                    .map(|f| f.mapped(transform).unwrap())
-                    .collect(),
-                vec![PixelRect::new(0, 0, 400, 400).unwrap(), fullscreen.unwrap()],
-            );
-            overlay
-        };
-        let select = |mut overlay: Overlay, x: u32, y: u32, drag: bool| {
-            let at = |x: u32, y: u32| Point {
-                x: x.into(),
-                y: y.into(),
-            };
-            let highlighted = overlay.pointer_moved(at(x, y));
-            assert_eq!(highlighted, !drag);
-            overlay.press();
-            if drag {
-                overlay.pointer_moved(at(x + 20, y + 20));
-            }
-            overlay.release();
-            overlay.crop()
-        };
+        let scene = |x11, parent, local_visible| dialog_frames(x11, parent, local_visible, false);
         // A visible local dialog proves smart policy. The remote float's X11
         // parent chain distinguishes a promoted dialog from an ordinary float.
         assert_eq!(
@@ -350,6 +395,39 @@ mod tests {
             );
             assert_eq!(select(ambiguous(), 394, 200, false), popup);
             assert_eq!(select(ambiguous(), 600, 70, false), fullscreen);
+        }
+    }
+
+    #[test]
+    fn dialog_on_another_fullscreen_workspace_can_paint_despite_reported_invisibility() {
+        use snag_core::geometry::PixelRect;
+        let scene = |x11, parent, local_visible| dialog_frames(x11, parent, local_visible, true);
+        let right = PixelRect::new(400, 0, 800, 400);
+        let left = PixelRect::new(0, 0, 400, 400);
+        let shown = scene(true, json!(12), Some(true));
+        assert_eq!(shown.len(), 4);
+        assert!(shown.iter().all(|f| f.x != 141.));
+        assert_eq!(
+            select(shown, 401, 200, false),
+            PixelRect::new(140, 140, 648, 260)
+        );
+        // A parentless float and a dialog under a known non-smart policy are hidden.
+        let unrelated = scene(true, Value::Null, Some(true));
+        assert!(unrelated.iter().all(|f| f.x != 140.));
+        assert_eq!(select(unrelated, 600, 200, false), right);
+        let hidden = scene(true, json!(11), Some(false));
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(select(hidden, 200, 200, false), left);
+        for (x11, policy) in [(true, None), (false, Some(true))] {
+            let ambiguous = || scene(x11, json!(11), policy);
+            for x in [394, 600] {
+                assert_eq!(
+                    select(ambiguous(), x, 200, true),
+                    PixelRect::new(x, 200, x + 20, 220)
+                );
+            }
+            assert_eq!(select(ambiguous(), 600, 70, false), right);
+            assert_eq!(select(ambiguous(), 200, 70, false), left);
         }
     }
 }
