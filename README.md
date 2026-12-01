@@ -53,13 +53,13 @@ X11 captures directly. The interactive save dialog uses the FileChooser portal o
 
 Window selection works directly on X11, Sway, Hyprland and Niri. On Niri, a window needs a reported viewport position. Niri 26.04 reports these for floating windows. Drag to select in Niri Overview or on an output where a fullscreen window makes visibility uncertain. On other desktops, or whenever Snag cannot identify the window under the pointer, drag to select.
 
-On GNOME Wayland, enable **Snag Window Bounds** for your account in **Extensions** after installing the Debian package. If it is missing, sign out and back in. To enable it from a terminal in your session, run this command.
+On GNOME Wayland, enable **Snag Window Bounds** for your account in **Extensions** after installing the Debian package. It provides window selection and lets [Snag's shortcut](#gnome) capture open Shell menus. If it is missing, sign out and back in. To enable it from a terminal in your session, run this command.
 
 ```sh
 gnome-extensions enable snag-window-bounds@andreiilie.github.io
 ```
 
-While the extension is enabled, apps permitted to contact GNOME Shell on your session bus can request window positions and sizes in stacking order. The reply contains geometry only. Disable the extension in **Extensions** to withdraw access.
+While the extension is enabled, apps permitted to contact GNOME Shell on your session bus can request window positions and sizes in stacking order. The reply contains geometry only. To recognize Snag's shortcut, the extension also reads your keyboard shortcuts from GNOME Settings and keeps them within GNOME Shell. Disable the extension in **Extensions** to withdraw access.
 
 ## Usage
 
@@ -99,6 +99,8 @@ The filename template presets the suggested name using local time at capture. Th
 ### GNOME
 
 Open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts**. Add a shortcut named **Snag** with command `snag`. Choose **Set Shortcut**, press **Print**, confirm reassignment from the built-in screenshot tool if prompted, then choose **Add**. [GNOME shortcut guide](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html)
+
+GNOME ignores custom shortcuts while a Shell menu is open. With [Snag Window Bounds](#desktop-requirements) enabled, Snag's shortcut also works while a top bar or desktop menu, an app folder or GNOME's screenshot tool is open. The screenshot includes the open menu, which closes when Snag's overlay appears so your first click goes to Snag. The shortcut's command must run Snag directly, such as `snag` or `/usr/bin/snag --accept-on-select`. When the extension can't confirm that the keys belong to Snag alone, for example because another shortcut uses them too, GNOME handles the key press as usual. The first capture may show a permission prompt that closes the menu. After allowing it, reopen the menu and press the shortcut again.
 
 If GNOME denies a capture from the shortcut, check that the Snag desktop entry is installed. On systems where the portal identifies the app as `snag`, you can grant that app screenshot access for your account and retry. Run this in your desktop session if you want that persistent permission. [Portal permission store](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.impl.portal.PermissionStore.html)
 

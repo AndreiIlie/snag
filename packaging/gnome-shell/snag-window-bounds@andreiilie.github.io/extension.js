@@ -1,7 +1,13 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {AppFolderDialog} from 'resource:///org/gnome/shell/ui/appDisplay.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {PopupMenu} from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+import {PopupShortcuts} from './popupShortcuts.js';
 
 const windowBounds = `<node>
     <interface name="io.github.andreiilie.Snag.WindowBounds">
@@ -20,9 +26,14 @@ export default class WindowBoundsExtension extends Extension {
     enable() {
         this._service = Gio.DBusExportedObject.wrapJSObject(windowBounds, this);
         this._service.export(Gio.DBus.session, '/io/github/andreiilie/Snag/WindowBounds');
+        this._popupShortcuts = new PopupShortcuts({
+            Clutter, Meta, Shell, Main, global, PopupMenu, AppFolderDialog, bus: Gio.DBus.session,
+        });
     }
 
     disable() {
+        this._popupShortcuts.destroy();
+        this._popupShortcuts = null;
         this._service.unexport();
         this._service = null;
     }
