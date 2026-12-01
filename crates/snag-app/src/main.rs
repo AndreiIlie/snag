@@ -4,6 +4,7 @@ mod clipboard;
 mod clock;
 mod file_uri;
 mod monitors;
+mod notify;
 mod overlay;
 mod run;
 mod save_dialog;
@@ -12,8 +13,15 @@ mod session;
 mod tests;
 
 use cli::Command;
+use run::RunError;
 use snag_core::config::{Config, config_path};
-use std::{env, error::Error, process::ExitCode, thread};
+use std::{
+    env,
+    error::Error,
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
+    thread,
+};
 
 fn execute(command: Command) -> Result<(), Box<dyn Error>> {
     if command == Command::ServeClipboard {
@@ -39,8 +47,28 @@ fn main() -> ExitCode {
     match execute(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("snag: {e}");
+            report(
+                e.as_ref(),
+                io::stderr().is_terminal(),
+                &mut io::stderr(),
+                notify::desktop,
+            );
             ExitCode::FAILURE
         }
+    }
+}
+
+fn report(
+    error: &(dyn Error + 'static),
+    terminal: bool,
+    stderr: &mut impl Write,
+    notify: impl FnOnce(&str, &str) -> Result<(), Box<dyn Error>>,
+) {
+    let _ = writeln!(stderr, "snag: {error}");
+    if !terminal
+        && let Some(RunError::Capture(e)) = error.downcast_ref()
+        && let Err(e) = notify("Screen capture failed", &e.0)
+    {
+        let _ = writeln!(stderr, "snag: could not show a desktop notification: {e}");
     }
 }

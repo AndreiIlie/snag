@@ -1,7 +1,12 @@
 use crate::{
     cli::{Command, Destination},
     clock::Clock,
+<<<<<<< HEAD
     run::{Choice, OverlayWindow, RunError, SaveDialog, run, save_png, write_file_with},
+=======
+    report,
+    run::{Choice, OverlayWindow, RunError, SaveDialog, run},
+>>>>>>> origin/main
 };
 use snag_core::{
     config::Config,
@@ -739,4 +744,63 @@ fn save_keeps_the_access_acl_of_the_replaced_file() {
     assert_eq!(copied[..len], acl);
     assert_eq!(mode(&path), 0o640);
     assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[test]
+fn report_notifies_capture_failures_only_without_a_terminal() {
+    let capture = RunError::Capture(CaptureError("Screenshot portal: denied".into()));
+    let line = "snag: screen capture failed: Screenshot portal: denied\n";
+    let mut notified = Vec::new();
+    let mut stderr = Vec::new();
+    report(&capture, false, &mut stderr, |summary, body| {
+        notified.push((summary.to_owned(), body.to_owned()));
+        Ok(())
+    });
+    assert_eq!(String::from_utf8(stderr).unwrap(), line);
+    assert_eq!(
+        notified,
+        [(
+            "Screen capture failed".to_owned(),
+            "Screenshot portal: denied".to_owned()
+        )]
+    );
+
+    let mut stderr = Vec::new();
+    report(&capture, true, &mut stderr, |_, _| {
+        panic!("terminal run notified")
+    });
+    assert_eq!(String::from_utf8(stderr).unwrap(), line);
+
+    let mut stderr = Vec::new();
+    report(&capture, false, &mut stderr, |_, _| {
+        Err("no session bus".into())
+    });
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("{line}snag: could not show a desktop notification: no session bus\n")
+    );
+}
+
+#[test]
+fn report_never_notifies_cancellation_or_other_errors() {
+    let errors: [Box<dyn std::error::Error>; 5] = [
+        Box::new(RunError::Cancelled),
+        Box::new(RunError::Overlay("no display".into())),
+        Box::new(RunError::Export(decode_png(b"invalid PNG").unwrap_err())),
+        Box::new(RunError::Destinations {
+            save: Some("could not save shot.png: denied".into()),
+            clipboard: Some(ClipboardError("helper exited".into())),
+        }),
+        Box::new(io::Error::other("invalid config")),
+    ];
+    for error in errors {
+        let mut stderr = Vec::new();
+        report(error.as_ref(), false, &mut stderr, |_, _| {
+            panic!("{error} notified")
+        });
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!("snag: {error}\n")
+        );
+    }
 }
