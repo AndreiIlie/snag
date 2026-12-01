@@ -73,7 +73,9 @@ While the extension is enabled, apps permitted to contact GNOME Shell on your se
 
 Hover over a window to see its blue outline. Click the window button to select its whole frame from the screenshot, including anything covering it. You can also drag a custom rectangle. With `--accept-on-select`, releasing the button or finishing the drag immediately copies or saves the crop.
 
-Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. The toolbar has a button to copy all screens and adds a monitor button when Snag displays separate monitor windows. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
+The bottom-center bar appears before you select a region, including with `--accept-on-select`. **All screens** copies the full screenshot. When Snag displays separate monitor windows, **Monitor** copies the active monitor. Both buttons copy and close the overlay even when you supply `--output`. **Cancel** closes the overlay without copying or saving.
+
+Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
 
 When Snag runs without a terminal, such as from a launcher or shortcut, a failed capture also shows a desktop notification.
 

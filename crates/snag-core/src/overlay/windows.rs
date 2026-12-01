@@ -97,11 +97,11 @@ pub(crate) struct WindowHover {
     button: SnapButton,
 }
 
-/// The decorations that can change on pointer motion before a crop is drawn.
+/// The window hover and resting bar before a crop is drawn.
 #[derive(Clone, Copy)]
 pub struct RestingState {
     hover: Option<WindowHover>,
-    active: usize,
+    bar_monitor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,17 +196,20 @@ fn exposed_part(
 }
 
 impl Overlay {
+    /// Snapshot the decorations without a crop, including while a drag hides them.
     pub fn resting_state(&self) -> Option<RestingState> {
-        (self.selection.is_none() && self.drag.is_none()).then_some(RestingState {
+        self.selection.is_none().then_some(RestingState {
             hover: self.hover,
-            active: self.active,
+            bar_monitor: self.drag.is_none().then_some(self.active),
         })
     }
 
-    /// Compare the visible outline, button and resting toolbar on one unchanged view.
+    /// Compare visible decorations on one view. A shared crop redraws every view.
     pub fn resting_changed_on(&self, before: RestingState, monitor: usize) -> bool {
-        if before.active != self.active
-            && (monitor == before.active || monitor == self.active)
+        let Some(after) = self.resting_state() else {
+            return true;
+        };
+        if (before.bar_monitor == Some(monitor)) != (after.bar_monitor == Some(monitor))
             && self.rest_bar(monitor).is_some()
         {
             return true;
@@ -221,7 +224,7 @@ impl Overlay {
             let button = hover.and_then(|h| h.button_edges(monitor, view));
             (outline, button)
         };
-        before.hover != self.hover && decorations(before.hover) != decorations(self.hover)
+        before.hover != after.hover && decorations(before.hover) != decorations(after.hover)
     }
 
     /// Install the frozen frames and any known display slices, in capture pixels.
@@ -282,9 +285,7 @@ impl Overlay {
 
     pub(crate) fn rest_bar(&self, monitor: usize) -> Option<Toolbar> {
         let MonitorView { view, scale } = self.monitors[monitor];
-        self.accept_on_select
-            .is_none()
-            .then(|| Toolbar::place_resting(view.window, scale, self.monitors.len() > 1))?
+        Toolbar::place_resting(view.window, scale, self.monitors.len() > 1)
     }
 
     fn front_window(&self, view: View, at: Point) -> Option<usize> {
@@ -526,13 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn gap_button_centers_in_the_full_exposed_strip_and_selects_the_tile() {
+    fn gap_button_centers_in_the_exposed_strip_and_selects_the_tile() {
         use crate::monitor::CaptureTransform;
         let size = (800, 400);
         let outputs = [rect(0, 0, 400, 400), rect(400, 0, 800, 400)];
         let tile = outputs[1];
         for (origin, steps, pointer, target) in [
-            (at(550, 0), (1, 0), at(20, 200), at(75, 200)),
+            // The resting buttons bound the vertical strip at y = 344.
+            (at(550, 0), (1, 0), at(20, 200), at(75, 172)),
             (at(400, 150), (0, 1), at(200, 20), at(200, 75)),
         ] {
             let monitors =
@@ -706,8 +708,46 @@ mod tests {
         assert_eq!(changed(&overlay, before), [true, true, false]);
         // Moving through empty space on the third display moves the resting toolbar.
         assert_eq!(move_to(&mut overlay, 2, 100.), [true, false, true]);
-        overlay.press();
-        assert!(overlay.resting_state().is_none());
+        let before = overlay.resting_state().unwrap();
+        assert!(overlay.press());
+        assert_eq!(changed(&overlay, before), [false, false, true]);
+    }
+
+    #[test]
+    fn accept_on_select_empty_release_redraws_views_with_restored_decorations() {
+        let capture = (600, 300);
+        let monitors = [rect(0, 0, 300, 300), rect(300, 0, 600, 300)].map(|source| {
+            (
+                View::slice(capture, source, (300, 300)).unwrap(),
+                ScaleFactor::ONE,
+            )
+        });
+        // Only the outline reaches the left monitor.
+        let window = WindowFrame {
+            rect: rect(250, 20, 450, 100),
+            stack: 0.into(),
+        };
+        let changed = |model: &Overlay, before: Option<RestingState>| {
+            [0, 1].map(|i| before.is_none_or(|before| model.resting_changed_on(before, i)))
+        };
+        for (frames, redraws) in [(vec![], [false, true]), (vec![window], [true, true])] {
+            let mut overlay = Overlay::new_monitors(monitors.into())
+                .unwrap()
+                .with_accept_on_select(Some(Action::Copy));
+            overlay.set_windows(frames, vec![]);
+            overlay.pointer_moved_at(0, at(100, 50));
+            assert!(overlay.press());
+            for (point, has_crop) in [(at(50, 80), true), (at(50, 50), false)] {
+                let before = overlay.resting_state();
+                assert!(overlay.pointer_moved_on(0, 1, point));
+                assert_eq!(overlay.crop().is_some(), has_crop);
+                assert_eq!(changed(&overlay, before), [true, true]);
+            }
+
+            let before = overlay.resting_state();
+            assert_eq!(overlay.release(), (true, None));
+            assert_eq!(changed(&overlay, before), redraws);
+        }
     }
 
     #[test]
