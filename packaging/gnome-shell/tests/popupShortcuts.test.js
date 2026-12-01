@@ -28,7 +28,8 @@ const ActionMode = {
 const launcher = ActionMode.NORMAL | ActionMode.OVERVIEW;
 const power =
     launcher | ActionMode.LOCK_SCREEN | ActionMode.UNLOCK_SCREEN | ActionMode.LOGIN_SCREEN;
-const lockscreen = 0xffffffff & ~ActionMode.LOGIN_SCREEN;
+// Shell stores registered modes as unsigned D-Bus values.
+const lockscreen = (0xffffffff & ~ActionMode.LOGIN_SCREEN) >>> 0;
 const tokenMasks = {
     shift: SHIFT, shft: SHIFT, control: CONTROL, ctrl: CONTROL, ctl: CONTROL, primary: CONTROL,
     alt: MOD1, mod1: MOD1, meta: MOD1, mod2: MOD2, mod3: MOD3, mod4: MOD4, super: MOD4, hyper: 0,
@@ -56,7 +57,7 @@ const defaultBindings = [
     ['XF86AudioMedia', launcher], ['XF86Calculator', launcher], ['<Primary><Alt>t', launcher],
     ['XF86WWW', launcher], ['<Control><Alt>Delete', launcher], ['XF86Battery', launcher],
     ['XF86Sleep', power], ['XF86PowerOff', power], ['XF86AudioRepeat', 0xffffffff],
-    ['<Alt><Super>s', 0xffffffff], ['<Super>l', 0xffffffff & ~ActionMode.UNLOCK_SCREEN],
+    ['<Alt><Super>s', 0xffffffff], ['<Super>l', (0xffffffff & ~ActionMode.UNLOCK_SCREEN) >>> 0],
 ];
 
 const FakeWM = GObject.registerClass({
@@ -86,6 +87,8 @@ class FakeDisplay {
         this.grabs = new Map();
         this.nextAction = 200;
         this.activations = [];
+        // Runs while Shell forwards an activation, like a launch reported at once.
+        this.onActivate = null;
     }
 
     _parse(accelerator) {
@@ -154,6 +157,7 @@ class FakeDisplay {
 
     emit(signal, action, device, time) {
         this.activations.push({signal, action, device, time});
+        this.onActivate?.(action);
     }
 }
 
@@ -211,6 +215,7 @@ class Session {
         const session = this;
         this.Main = {
             actionMode: ActionMode.NORMAL,
+            sessionMode: {isLocked: false},
             modalActorFocusStack: [],
             shellDBusService: {
                 _grabbedAccelerators: new Map(),
@@ -308,6 +313,7 @@ class Session {
             Meta: {
                 KeyBindingFlags: {CUSTOM_TRIGGER: 1 << 6},
                 KeyBindingAction: {NONE: 0},
+                WindowClientType: {WAYLAND: 0, X11: 1},
                 external_binding_name_for_action: action => `external-grab-${action}`,
             },
             Shell: {ActionMode, WM: FakeWM},
@@ -383,8 +389,15 @@ class Session {
         }
     }
 
-    map(pid) {
-        const window = {pid, get_pid: () => pid};
+    /** Maps a window, by default one of Snag's overlay windows. */
+    map(pid, {name = 'snag', title = 'snag', client = 0} = {}) {
+        const window = {
+            pid,
+            get_pid: () => pid,
+            get_wm_class: () => name,
+            get_title: () => title,
+            get_client_type: () => client,
+        };
         this.wm.emit('map', {meta_window: window});
         return window;
     }
@@ -538,8 +551,8 @@ test('an occupied probe mask is retried with another', () => {
     const occupied = new Session();
     occupied.custom('custom0', '<Control>F9');
     occupied.startDaemon();
-    for (const rare of [MOD3, MOD5, MOD3 | MOD5]) {
-        for (const extra of [0, SHIFT, CONTROL, MOD1])
+    for (const rare of [MOD3, MOD5, MOD3 | MOD5, 0]) {
+        for (const extra of [0, SHIFT, CONTROL, MOD1, MOD4])
             occupied.display.grab_accelerator(`${tokensFor(CONTROL | rare | extra)}0xc7`, 0);
     }
     occupied.enable().openMenu();
@@ -571,6 +584,26 @@ test('a probe modifier that Mutter ignores is skipped', () => {
     assertEqual(activations(session), [actions[path]], 'activations');
 });
 
+test('a chord holding Mod3 and Mod5 is probed with another modifier', () => {
+    const session = new Session();
+    const path = session.custom('custom0', '<Mod3><Mod5>s');
+    const actions = session.startDaemon();
+    session.enable().openMenu();
+    assertEqual(session.press('s', MOD3 | MOD5), 'stopped', 'Shift probe');
+    // Another application holds the key under the Shift probe.
+    session.display.grab_accelerator(`${tokensFor(SHIFT | MOD3 | MOD5)}0x27`, 0);
+    assertEqual(session.press('s', MOD3 | MOD5), 'stopped', 'Control probe');
+    assertEqual(activations(session), [actions[path], actions[path]], 'activations');
+
+    const shared = new Session();
+    shared.custom('custom0', '<Mod3><Mod5>s');
+    shared.custom('custom1', '<Mod3><Mod5>s', 'gnome-terminal');
+    shared.startDaemon();
+    shared.enable().openMenu();
+    assertEqual(shared.press('s', MOD3 | MOD5), 'propagated', 'another shortcut, same keys');
+    assertEqual(shared.display.activations, [], 'no activation');
+});
+
 test('an earlier press of the same key does not identify a later one', () => {
     const session = new Session();
     session.custom('custom0', '<Shift><Super>s');
@@ -590,13 +623,11 @@ test('shortcuts outside popups keep their native handling', () => {
     const actions = session.startDaemon();
     session.enable();
     assertEqual(session.press('s', SHIFT | MOD4), 'native', 'normal mode');
+    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'enabled on the lock screen');
     session.Main.actionMode = ActionMode.OVERVIEW;
     assertEqual(session.press('s', SHIFT | MOD4), 'native', 'overview');
-    session.Main.actionMode = ActionMode.NORMAL;
-    session.openMenu();
-    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'enabled on the lock screen');
-    assertEqual(activations(session), [actions[path], actions[path], actions[lockscreenPath]],
-        'activations');
+    const expected = [actions[path], actions[lockscreenPath], actions[path]];
+    assertEqual(activations(session), expected, 'activations');
     assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'no handoff');
 });
 
@@ -651,6 +682,123 @@ test('the first Snag window takes input from the menu', () => {
     assertEqual([menu.closed, session.activated], [1, [first]], 'handoff to the first window');
     assertEqual(session.Main.modalActorFocusStack.length, 0, 'menu input released');
     assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff finished');
+});
+
+test('a launch reported during dispatch is not missed', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    const menu = session.openMenu();
+    session.display.onActivate = () => session.bus.launched(daemonOwner, 70);
+    assertEqual(session.press('s', SHIFT | MOD4), 'stopped', 'press');
+    const overlay = session.map(70);
+    assertEqual([menu.closed, session.activated], [1, [overlay]], 'handoff');
+});
+
+test('other launches by the Settings Daemon never take the menu input', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable();
+    const menu = session.openMenu();
+    session.press('s', SHIFT | MOD4);
+    // Launches for other shortcuts arrive before and after Snag's own.
+    for (const pid of [80, 81, 82])
+        session.bus.launched(daemonOwner, pid);
+    session.map(80, {name: 'org.gnome.Terminal', title: 'Terminal'});
+    session.map(82, {name: 'org.gnome.Calculator', title: 'Calculator'});
+    session.map(83);
+    session.map(81, {client: 1});
+    session.map(81, {title: 'Snag preferences'});
+    assertEqual([menu.closed, session.activated.length], [0, 0], 'no handoff to other windows');
+    const overlay = session.map(81);
+    assertEqual([menu.closed, session.activated], [1, [overlay]], 'handoff to the overlay');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff finished');
+});
+
+test('a second press in the same menu keeps the first launch', () => {
+    const session = new Session();
+    const path = session.custom('custom0', '<Shift><Super>s');
+    const actions = session.startDaemon();
+    session.enable();
+    const menu = session.openMenu();
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 90);
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 91);
+    const overlay = session.map(90);
+    session.map(91);
+    assertEqual(activations(session), [actions[path], actions[path]], 'two launches');
+    assertEqual([menu.closed, session.activated], [1, [overlay]], 'the first overlay');
+});
+
+test('a launch without an overlay leaves no handoff behind', () => {
+    // A missing executable reports no launch, and a full screen capture maps no window.
+    for (const launch of [null, 100]) {
+        const session = new Session();
+        session.custom('custom0', '<Shift><Super>s');
+        session.startDaemon();
+        session.enable();
+        const menu = session.openMenu();
+        session.press('s', SHIFT | MOD4);
+        if (launch)
+            session.bus.launched(daemonOwner, launch);
+        session.bus.launched(daemonOwner, 101);
+        session.map(101, {name: 'org.gnome.Terminal', title: 'Terminal'});
+        assertEqual([menu.closed, session.activated.length], [0, 0], 'an unrelated app');
+        menu.close();
+        session.map(102, {name: 'org.gnome.Nautilus', title: 'Files'});
+        assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff dropped');
+        session.bus.launched(daemonOwner, 103);
+        session.map(103);
+        assertEqual(session.activated.length, 0, 'a later overlay');
+    }
+});
+
+test('a Snag shortcut enabled on the lock screen runs once and hands over the menu', () => {
+    const session = new Session();
+    const path = session.custom('custom0', '<Shift><Super>s', 'snag', true);
+    session.custom('custom1', '<Shift><Super>x', 'gnome-terminal', true);
+    const actions = session.startDaemon();
+    session.enable();
+    const menu = session.openMenu();
+    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'another command');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'no handoff for it');
+    // A desktop-only binding that later takes the same keys is not registered for them.
+    session.settings.set_strv('help', ['<Shift><Super>s']);
+    session.display.onActivate = () => session.bus.launched(daemonOwner, 110);
+    assertEqual(session.press('s', SHIFT | MOD4), 'native', 'GNOME runs it in the menu');
+    const lockscreenActions = [actions[`${customRoot}/custom1/`], actions[path]];
+    assertEqual(activations(session), lockscreenActions, 'one launch each');
+    const overlay = session.map(110);
+    assertEqual([menu.closed, session.activated], [1, [overlay]], 'handoff');
+});
+
+test('the lock screen keeps GNOME handling', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    const path = session.custom('custom1', '<Shift><Super>x', 'snag', true);
+    const actions = session.startDaemon();
+    session.enable();
+    session.Main.sessionMode.isLocked = true;
+    session.Main.actionMode = ActionMode.LOCK_SCREEN;
+    const menu = session.openMenu();
+    assertEqual(session.press('s', SHIFT | MOD4), 'propagated', 'desktop shortcut');
+    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'lock screen shortcut');
+    assertEqual(activations(session), [actions[path]], 'only the native launch');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'no handoff');
+
+    const locking = new Session();
+    locking.custom('custom0', '<Shift><Super>s');
+    locking.startDaemon();
+    locking.enable();
+    const open = locking.openMenu();
+    locking.press('s', SHIFT | MOD4);
+    locking.bus.launched(daemonOwner, 120);
+    locking.Main.sessionMode.isLocked = true;
+    locking.map(120);
+    assertEqual([menu.closed, open.closed, locking.activated.length], [0, 0, 0], 'no handoff');
 });
 
 test('app folders pop down and the screenshot UI closes instantly', () => {

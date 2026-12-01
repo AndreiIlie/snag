@@ -4,6 +4,8 @@ import GObject from 'gi://GObject';
 
 const mediaKeys = 'org.gnome.settings-daemon.plugins.media-keys';
 const daemon = 'org.gnome.SettingsDaemon.MediaKeys';
+// Snag's overlay windows set this Wayland app ID and title.
+const overlayName = 'snag';
 
 // Settings Daemon 50 registers these keys like custom shortcuts, for the desktop and Overview only.
 const launcherKeys = [
@@ -11,16 +13,15 @@ const launcherKeys = [
     'email', 'control-center', 'www', 'battery-status', 'rfkill', 'rfkill-bluetooth',
 ];
 
-// Temporary probe grabs add one of these rarely used modifier sets, with Mutter's fixed masks.
-const probes = [];
-for (const [extra, extraMask] of [['', 0], ['<Shift>', 0x1], ['<Control>', 0x4], ['<Alt>', 0x8]]) {
-    for (const [rare, rareMask] of [['<Mod3>', 0x20], ['<Mod5>', 0x80], ['<Mod3><Mod5>', 0xa0]])
-        probes.push([rare + extra, rareMask | extraMask]);
-}
-// Mutter ignores Lock and Mod2, so an effective mask only holds these modifiers.
+// Mutter ignores Lock and Mod2, so an effective mask only holds these modifiers, whose masks are
+// fixed.
 const maskTokens = [[0x1, '<Shift>'], [0x4, '<Control>'], [0x8, '<Mod1>'], [0x20, '<Mod3>'],
     [0x40, '<Mod4>'], [0x80, '<Mod5>']];
 const tokenMask = maskTokens.reduce((mask, [bit]) => mask | bit, 0);
+// Temporary probe grabs add one of these modifier sets, rarely used ones first.
+const rare = [0x20, 0x80, 0xa0];
+const probes = [...rare, ...[0x1, 0x4, 0x8].flatMap(extra => rare.map(mask => mask | extra)),
+    0x1, 0x4, 0x8, 0x40];
 
 function tokens(mask) {
     return maskTokens.filter(([bit]) => mask & bit).map(([, token]) => token).join('');
@@ -36,7 +37,7 @@ function runsSnag(command) {
 
 /**
  * Runs Snag's custom shortcut while a Shell menu, app folder or the screenshot UI holds input,
- * then hands that input to the first overlay window Snag maps.
+ * then hands that input to the first overlay window of a Snag process the shortcut launches.
  */
 export class PopupShortcuts {
     /**
@@ -48,7 +49,12 @@ export class PopupShortcuts {
         this._observed = null;
         this._pending = null;
         const {Clutter, Shell} = shell;
-        // Mutter reports the binding of each key press here before Shell filters it.
+        const {NORMAL, OVERVIEW, ALL, LOGIN_SCREEN} = Shell.ActionMode;
+        // The Settings Daemon registers custom shortcuts with one of these modes. Shell filters
+        // the first in popups but runs the second, used for shortcuts enabled on the lock screen.
+        this._launcherModes = NORMAL | OVERVIEW;
+        this._lockScreenModes = (ALL & ~LOGIN_SCREEN) >>> 0;
+        // Mutter reports the binding of each key press here before Shell filters or runs it.
         this._signal = GObject.signal_lookup('filter-keybinding', Shell.WM);
         this._hook = GObject.signal_add_emission_hook(this._signal, 0, (_hint, [, binding]) => {
             const event = Clutter.get_current_event();
@@ -57,6 +63,12 @@ export class PopupShortcuts {
                 keycode: event.get_key_code(),
                 time: event.get_time_us(),
             } : null;
+            // A Snag shortcut enabled on the lock screen still runs in popups, so only watch for
+            // the overlay its launch maps.
+            const press = this._observed &&
+                this._snagPress(this._observed, event, this._lockScreenModes);
+            if (press)
+                this._arm(press);
             return true;
         });
         this._filter = Clutter.Event.add_filter(null, event => this._filterEvent(event));
@@ -69,35 +81,46 @@ export class PopupShortcuts {
     }
 
     _filterEvent(event) {
-        const {Clutter, Main, Meta, Shell, global} = this._shell;
+        const {Clutter, global} = this._shell;
         if (event.type() !== Clutter.EventType.KEY_PRESS)
             return Clutter.EVENT_PROPAGATE;
         const observed = this._observed;
         this._observed = null;
-        if (observed?.keycode !== event.get_key_code() || observed.time !== event.get_time_us() ||
-            event.get_flags() & Clutter.EventFlags.FLAG_REPEATED ||
-            Main.actionMode !== Shell.ActionMode.POPUP)
+        // A press observed above only gets here when Shell filtered its binding.
+        if (observed?.keycode !== event.get_key_code() || observed.time !== event.get_time_us())
             return Clutter.EVENT_PROPAGATE;
+        const press = this._snagPress(observed, event, this._launcherModes);
+        if (!press)
+            return Clutter.EVENT_PROPAGATE;
+        // Watch for the launch before the Settings Daemon can report it.
+        this._arm(press);
+        global.display.emit('accelerator-activated', press.action, event.get_source_device(),
+            event.get_time());
+        return Clutter.EVENT_STOP;
+    }
 
+    /**
+     * The popup and Settings Daemon action of a press of Snag's shortcut whose action Shell
+     * allows in the given modes, or null.
+     */
+    _snagPress({keycode, mask}, event, modes) {
+        const {Clutter, Main, Meta, Shell, global} = this._shell;
+        // Only popups qualify, and the lock screen keeps GNOME's own handling.
+        if (Main.actionMode !== Shell.ActionMode.POPUP || Main.sessionMode.isLocked ||
+            event.get_flags() & Clutter.EventFlags.FLAG_REPEATED)
+            return null;
         const record = Main.modalActorFocusStack.at(-1);
         const dismiss = this._dismisser(record?.actor);
-        const action = global.display.get_keybinding_action(observed.keycode, observed.mask);
+        const action = global.display.get_keybinding_action(keycode, mask);
         const {shellDBusService} = Main;
         const sender = shellDBusService._grabbedAccelerators.get(action);
         const daemonOwner = shellDBusService._senderChecker._allowlistMap.get(daemon);
-        // Only bindings registered like custom shortcuts are left out of Shell's popups.
-        const modes = Main.wm._allowedKeybindings[Meta.external_binding_name_for_action(action)];
-        const {NORMAL, OVERVIEW} = Shell.ActionMode;
-        if (!dismiss || !sender || sender !== daemonOwner || modes !== (NORMAL | OVERVIEW))
-            return Clutter.EVENT_PROPAGATE;
-
-        const owner = this._owner(this._candidates(), observed.keycode, observed.mask);
-        if (!owner?.snag)
-            return Clutter.EVENT_PROPAGATE;
-        global.display.emit('accelerator-activated', action, event.get_source_device(),
-            event.get_time());
-        this._await(record, dismiss, sender);
-        return Clutter.EVENT_STOP;
+        const allowed = Main.wm._allowedKeybindings[Meta.external_binding_name_for_action(action)];
+        if (!dismiss || !sender || sender !== daemonOwner || allowed >>> 0 !== modes)
+            return null;
+        const candidates = this._candidates(modes === this._lockScreenModes);
+        const owner = this._owner(candidates, keycode, mask);
+        return owner?.snag ? {record, dismiss, sender, action} : null;
     }
 
     _dismisser(actor) {
@@ -117,17 +140,19 @@ export class PopupShortcuts {
             this._shell.settingsBackend ?? null, path);
     }
 
-    /** The Settings Daemon bindings registered for the desktop and Overview only. */
-    _candidates() {
+    /**
+     * The Settings Daemon bindings registered with one set of custom shortcut modes: those for
+     * the desktop and Overview only, or the custom shortcuts enabled on the lock screen.
+     */
+    _candidates(lockScreen) {
         const settings = this._settings(mediaKeys);
-        const candidates = launcherKeys.flatMap(id => [id, `${id}-static`]
+        const candidates = lockScreen ? [] : launcherKeys.flatMap(id => [id, `${id}-static`]
             .filter(key => settings.settings_schema.has_key(key))
             .flatMap(key => settings.get_strv(key))
             .map(accelerator => ({id, accelerator, snag: false})));
         for (const path of settings.get_strv('custom-keybindings')) {
             const custom = this._settings(`${mediaKeys}.custom-keybinding`, path);
-            // A shortcut enabled on the lock screen is registered for popups as well.
-            if (!custom.get_boolean('enable-in-lockscreen')) {
+            if (custom.get_boolean('enable-in-lockscreen') === lockScreen) {
                 candidates.push({
                     id: path,
                     accelerator: custom.get_string('binding'),
@@ -147,12 +172,14 @@ export class PopupShortcuts {
         const key = `0x${keycode.toString(16).padStart(2, '0')}`;
         const unresolved = new Set(candidates);
         const owners = new Set();
-        for (const [probe, probeMask] of probes) {
+        for (const probeMask of probes) {
             const lookup = mask | probeMask;
-            // A usable probe is free on this key, and Mutter's lookup keeps its modifiers.
+            // A usable probe only adds modifiers, is free on this key, and Mutter's lookup keeps
+            // its modifiers.
             if (!unresolved.size || probeMask & mask ||
                 !this._resolves(tokens(lookup) + key, keycode, lookup))
                 continue;
+            const probe = tokens(probeMask);
             for (const candidate of unresolved) {
                 const modifiers = candidate.accelerator.match(/^(?:<[^>]*>)*/)[0];
                 let resolves = this._resolves(probe + modifiers + key, keycode, lookup);
@@ -184,33 +211,42 @@ export class PopupShortcuts {
         }
     }
 
-    _await(record, dismiss, sender) {
+    /**
+     * Collects the processes the Settings Daemon launches from now on, until one of them maps a
+     * Snag overlay or the popup closes. Another press in the same popup keeps collecting.
+     */
+    _arm({record, dismiss, sender}) {
         const {bus, global} = this._shell;
+        if (this._pending?.record === record && this._pending.sender === sender)
+            return;
         this._clearPending();
-        const pending = this._pending = {record, dismiss, pid: 0};
+        const pending = this._pending = {record, dismiss, sender, pids: new Set()};
         pending.launch = bus.signal_subscribe(sender, 'org.gtk.gio.DesktopAppInfo', 'Launched',
             '/org/gtk/gio/DesktopAppInfo', null, Gio.DBusSignalFlags.NONE,
-            (_bus, _sender, _path, _interface, _signal, parameters) => {
-                bus.signal_unsubscribe(pending.launch);
-                pending.launch = 0;
-                pending.pid = parameters.get_child_value(2).get_int64();
-            });
+            (_bus, _sender, _path, _interface, _signal, parameters) =>
+                pending.pids.add(parameters.get_child_value(2).get_int64()));
         pending.map = global.window_manager.connect('map', (_wm, actor) => this._onMap(actor));
     }
 
     _onMap(actor) {
         const {Main} = this._shell;
-        const {record, dismiss, pid} = this._pending;
+        const {record, dismiss, pids} = this._pending;
         const window = actor.meta_window;
         const open = Main.modalActorFocusStack.includes(record);
-        if (open && (!pid || window.get_pid() !== pid))
+        if (open && !(pids.has(window.get_pid()) && this._isOverlay(window)))
             return;
         this._clearPending();
         // Another popup on top keeps its input.
-        if (open && Main.modalActorFocusStack.at(-1) === record) {
+        if (open && !Main.sessionMode.isLocked && Main.modalActorFocusStack.at(-1) === record) {
             dismiss();
             Main.activateWindow(window);
         }
+    }
+
+    _isOverlay(window) {
+        const {Meta} = this._shell;
+        return window.get_client_type() === Meta.WindowClientType.WAYLAND &&
+            window.get_wm_class() === overlayName && window.get_title() === overlayName;
     }
 
     _clearPending() {
@@ -218,8 +254,7 @@ export class PopupShortcuts {
         if (!pending)
             return;
         this._pending = null;
-        if (pending.launch)
-            this._shell.bus.signal_unsubscribe(pending.launch);
+        this._shell.bus.signal_unsubscribe(pending.launch);
         this._shell.global.window_manager.disconnect(pending.map);
     }
 }
