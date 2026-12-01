@@ -17,6 +17,7 @@ serde_json = "1"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screenshot", "file_chooser"] }
+zruntime = { version = "0.2", default-features = false, features = ["helper"] }
 x11rb = { version = "0.14", features = ["image"] }
 rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
 wayland-client = "0.31"

@@ -1504,6 +1504,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "winit",
  "x11rb 0.14.0",
+ "zruntime",
 ]
 
 [[package]]
