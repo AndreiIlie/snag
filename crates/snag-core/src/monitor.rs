@@ -1,6 +1,6 @@
 //! Maps a session's monitor layout onto the frozen capture, one slice per monitor.
 
-use crate::geometry::PixelRect;
+use crate::geometry::{PixelPoint, PixelRect, Point};
 
 /// A Wayland output in compositor logical coordinates.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,19 +75,26 @@ impl CaptureTransform {
         }
     }
 
+    /// Map a desktop point without clipping it to the capture.
+    pub fn point(self, point: Point) -> Option<PixelPoint> {
+        (point.x.is_finite() && point.y.is_finite()).then(|| PixelPoint {
+            x: ((point.x - self.origin.0) * self.scale.0).round() as i64,
+            y: ((point.y - self.origin.1) * self.scale.1).round() as i64,
+        })
+    }
+
     pub fn rect(self, x: f64, y: f64, width: f64, height: f64) -> Option<PixelRect> {
-        let (right, bottom) = (x + width, y + height);
-        if ![x, y, right, bottom].into_iter().all(f64::is_finite) {
-            return None;
-        }
-        let edge = |v: f64, origin: f64, scale: f64, limit: u32| {
-            ((v - origin) * scale).round().clamp(0.0, f64::from(limit)) as u32
-        };
+        let start = self.point(Point { x, y })?;
+        let end = self.point(Point {
+            x: x + width,
+            y: y + height,
+        })?;
+        let edge = |v: i64, limit: u32| v.clamp(0, i64::from(limit)) as u32;
         PixelRect::new(
-            edge(x, self.origin.0, self.scale.0, self.capture.0),
-            edge(y, self.origin.1, self.scale.1, self.capture.1),
-            edge(right, self.origin.0, self.scale.0, self.capture.0),
-            edge(bottom, self.origin.1, self.scale.1, self.capture.1),
+            edge(start.x, self.capture.0),
+            edge(start.y, self.capture.1),
+            edge(end.x, self.capture.0),
+            edge(end.y, self.capture.1),
         )
     }
 }
@@ -195,6 +202,18 @@ pub fn map_x11_layout(
     monitors: &[PixelMonitor],
     capture: (u32, u32),
 ) -> Option<Vec<(usize, PixelRect)>> {
+    let layout = x11_capture_layout(monitors, capture)?;
+    layout.can_place_overlays.then_some(layout.slices)
+}
+
+pub struct X11Layout {
+    pub slices: Vec<(usize, PixelRect)>,
+    pub can_place_overlays: bool,
+}
+
+/// Report known display coverage even when an oversized root or overlapping
+/// monitors require the overlay to show a fitted overview.
+pub fn x11_capture_layout(monitors: &[PixelMonitor], capture: (u32, u32)) -> Option<X11Layout> {
     let (cw, ch) = (i64::from(capture.0), i64::from(capture.1));
     let mut rects: Vec<Span> = Vec::with_capacity(monitors.len());
     let mut mapped = Vec::with_capacity(monitors.len());
@@ -211,10 +230,10 @@ pub fn map_x11_layout(
         rects.push(rect);
         mapped.push((i, slice));
     }
-    if bounding_box(&rects)? != (0, 0, cw, ch) || partially_overlap(&rects) {
-        return None;
-    }
-    Some(mapped)
+    Some(X11Layout {
+        can_place_overlays: bounding_box(&rects)? == (0, 0, cw, ch) && !partially_overlap(&rects),
+        slices: mapped,
+    })
 }
 
 /// Whether a window shows its slice without distortion: equal aspect, within a

@@ -106,7 +106,7 @@ impl App<'_> {
         if layout.monitors.len() <= 1 || self.open_monitors(events, &layout.monitors).is_err() {
             self.open_overview(events, layout.overview_can_capture_monitor)?;
         }
-        self.model.set_windows(frames, layout.slices);
+        self.model.set_windows_with_centers(frames, layout.slices);
         Ok(())
     }
 
@@ -292,6 +292,12 @@ impl ApplicationHandler for App<'_> {
             return;
         }
         let mut action = None;
+        let resting = match event {
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::Focused(true) => self.model.resting_state(),
+            _ => None,
+        };
         let redraw = match event {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw(index) {
@@ -368,7 +374,7 @@ impl ApplicationHandler for App<'_> {
             self.finish(events, Ok(action));
             return;
         }
-        // The windows share one selection, so a change repaints them all.
+        // Crop and annotation changes still repaint every view of the shared document.
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let cursor = self.model.cursor_at(index);
             if slot.cursor != Some(cursor) {
@@ -384,7 +390,7 @@ impl ApplicationHandler for App<'_> {
                 slot.window.set_cursor(icon);
                 slot.cursor = Some(cursor);
             }
-            if redraw {
+            if redraw && resting.is_none_or(|before| self.model.resting_changed_on(before, index)) {
                 slot.window.request_redraw();
             }
         }

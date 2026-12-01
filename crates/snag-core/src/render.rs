@@ -200,17 +200,17 @@ fn draw_outline(
     };
     let stroke = scale.get().round().max(1.0);
     // An edge that lies on another monitor leaves no border at the seam.
-    let shown = view.source;
-    if region.top() >= shown.top() {
+    let [draw_left, draw_right, draw_top, draw_bottom] = view.outline_sides(region);
+    if draw_top {
         fill(left, top, right, (top + stroke).min(bottom));
     }
-    if region.bottom() <= shown.bottom() {
+    if draw_bottom {
         fill(left, (bottom - stroke).max(top), right, bottom);
     }
-    if region.left() >= shown.left() {
+    if draw_left {
         fill(left, top, (left + stroke).min(right), bottom);
     }
-    if region.right() <= shown.right() {
+    if draw_right {
         fill((right - stroke).max(left), top, right, bottom);
     }
 }

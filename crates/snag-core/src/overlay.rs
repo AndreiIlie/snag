@@ -2,7 +2,7 @@ mod text;
 mod windows;
 
 use windows::WindowHover;
-pub use windows::{WindowFrame, WindowStack};
+pub use windows::{RestingState, WindowFrame, WindowStack};
 
 use crate::{
     annotation::{Annotation, Document, Edit, Style, Tool},

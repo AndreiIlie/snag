@@ -108,6 +108,16 @@ impl View {
         PixelRect::new(left as u32, top as u32, right as u32, bottom as u32)
     }
 
+    /// Only actual frame edges are drawn at a monitor seam.
+    pub(crate) fn outline_sides(self, rect: PixelRect) -> [bool; 4] {
+        [
+            rect.left() >= self.source.left(),
+            rect.right() <= self.source.right(),
+            rect.top() >= self.source.top(),
+            rect.bottom() <= self.source.bottom(),
+        ]
+    }
+
     /// The window pixels showing `rect`, with at least one pixel per selected axis.
     pub fn window_rect(self, rect: PixelRect) -> Option<PixelRect> {
         let [left, top, right, bottom] = self.window_edges(rect.intersection(self.source)?);

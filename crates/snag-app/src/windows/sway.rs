@@ -87,6 +87,7 @@ impl Node {
                             return None;
                         }
                         out.push(NativeFrame {
+                            original_center: None,
                             x: r.x.into(),
                             y: f64::from(r.y) - title,
                             width: r.width.into(),
@@ -189,7 +190,7 @@ mod tests {
         let size = (1000, 400);
         let transform = CaptureTransform::root_pixels(size);
         let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
-        overlay.set_windows(
+        overlay.set_windows_with_centers(
             frames
                 .into_iter()
                 .map(|f| f.mapped(transform).unwrap())

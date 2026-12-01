@@ -62,6 +62,13 @@ pub(crate) struct WindowHover {
     button: SnapButton,
 }
 
+/// The decorations that can change on pointer motion before a crop is drawn.
+#[derive(Clone, Copy)]
+pub struct RestingState {
+    hover: Option<WindowHover>,
+    active: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapButton {
     // Capture pixels, so a button centered at a monitor seam spans both views.
@@ -154,6 +161,34 @@ fn exposed_part(
 }
 
 impl Overlay {
+    pub fn resting_state(&self) -> Option<RestingState> {
+        (self.selection.is_none() && self.drag.is_none()).then_some(RestingState {
+            hover: self.hover,
+            active: self.active,
+        })
+    }
+
+    /// Compare the visible outline, button and resting toolbar on one unchanged view.
+    pub fn resting_changed_on(&self, before: RestingState, monitor: usize) -> bool {
+        if before.active != self.active
+            && (monitor == before.active || monitor == self.active)
+            && self.rest_bar(monitor).is_some()
+        {
+            return true;
+        }
+        let view = self.view_at(monitor);
+        let decorations = |hover: Option<WindowHover>| {
+            let outline = hover.and_then(|h| {
+                let area = view.visible_pixels(h.rect)?;
+                let sides = view.outline_sides(h.rect);
+                sides.contains(&true).then_some((area, sides))
+            });
+            let button = hover.and_then(|h| h.button_edges(monitor, view));
+            (outline, button)
+        };
+        before.hover != self.hover && decorations(before.hover) != decorations(self.hover)
+    }
+
     /// Install the frozen frames and any known display slices, in capture pixels.
     /// Keeping the slices excludes gaps even when the whole desktop is shown fitted.
     pub fn set_windows(&mut self, windows: Vec<WindowFrame>, outputs: Vec<PixelRect>) {
@@ -387,6 +422,43 @@ mod tests {
 
     fn canvas() -> Overlay {
         Overlay::new(View::fit((240, 240), (240, 240)).unwrap(), ScaleFactor::ONE)
+    }
+
+    #[test]
+    fn resting_redraws_follow_the_visible_frame_button_and_toolbar() {
+        let capture = (900, 300);
+        let monitors = (0..3)
+            .map(|i| {
+                let source = PixelRect::new(i * 300, 0, (i + 1) * 300, 300).unwrap();
+                (
+                    View::slice(capture, source, (300, 300)).unwrap(),
+                    ScaleFactor::ONE,
+                )
+            })
+            .collect();
+        let mut overlay = Overlay::new_monitors(monitors).unwrap();
+        let frames = [(50, 150), (180, 230), (250, 350)].map(|(left, right)| WindowFrame {
+            rect: PixelRect::new(left, 60, right, 140).unwrap(),
+            stack: 0.into(),
+        });
+        overlay.set_windows(frames.to_vec(), vec![]);
+        let changed =
+            |model: &Overlay, before| [0, 1, 2].map(|i| model.resting_changed_on(before, i));
+        let move_to = |model: &mut Overlay, monitor, x| {
+            let before = model.resting_state().unwrap();
+            model.pointer_moved_at(monitor, Point { x, y: 100. });
+            changed(model, before)
+        };
+        assert_eq!(move_to(&mut overlay, 0, 90.), [true, false, false]);
+        assert_eq!(move_to(&mut overlay, 0, 200.), [true, false, false]);
+        assert_eq!(move_to(&mut overlay, 0, 265.), [true, true, false]);
+        let before = overlay.resting_state().unwrap();
+        overlay.pointer_left_at(0);
+        assert_eq!(changed(&overlay, before), [true, true, false]);
+        // Moving through empty space on the third display moves the resting toolbar.
+        assert_eq!(move_to(&mut overlay, 2, 100.), [true, false, true]);
+        overlay.press();
+        assert!(overlay.resting_state().is_none());
     }
 
     #[test]

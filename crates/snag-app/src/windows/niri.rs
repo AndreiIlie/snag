@@ -107,6 +107,10 @@ impl LogicalOutput {
         let left = x.max(0.);
         let top = y.max(0.);
         (right > left && bottom > top).then(|| NativeFrame {
+            original_center: Some(snag_core::geometry::Point {
+                x: f64::from(self.x) + x + width / 2.,
+                y: f64::from(self.y) + y + height / 2.,
+            }),
             x: f64::from(self.x) + left,
             y: f64::from(self.y) + top,
             width: right - left,

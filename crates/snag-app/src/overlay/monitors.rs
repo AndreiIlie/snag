@@ -2,7 +2,7 @@ use snag_core::{
     geometry::{PixelRect, Point},
     monitor::{
         CaptureTransform, LogicalMonitor, MappedMonitor, PixelMonitor, WindowMonitor,
-        map_x11_layout, pair_wayland_monitors, wayland_capture_layout,
+        pair_wayland_monitors, wayland_capture_layout, x11_capture_layout,
     },
 };
 use std::time::Instant;
@@ -61,13 +61,12 @@ pub(super) fn monitor_layout(
         }
     } else {
         let single = matches!(handles.as_slice(), [h] if MonitorHandleExtX11::native_id(h) != 0);
-        let monitors = x11_layout(&handles, capture).unwrap_or_default();
-        Layout {
-            overview_can_capture_monitor: single || monitors.len() == 1,
-            slices: monitors.iter().map(|(_, m)| m.slice).collect(),
-            monitors,
-            transform: Some(CaptureTransform::root_pixels(capture)),
-        }
+        x11_layout(&handles, capture, single).unwrap_or_else(|| Layout {
+            overview_can_capture_monitor: single,
+            slices: Vec::new(),
+            monitors: Vec::new(),
+            transform: None,
+        })
     }
 }
 
@@ -106,10 +105,7 @@ fn wayland_layout(
     )
 }
 
-fn x11_layout(
-    handles: &[MonitorHandle],
-    capture: (u32, u32),
-) -> Option<Vec<(MonitorHandle, MonitorRegion)>> {
+fn x11_layout(handles: &[MonitorHandle], capture: (u32, u32), single: bool) -> Option<Layout> {
     // The X11 capture is the root window, which monitor positions already address.
     let monitors = handles
         .iter()
@@ -123,20 +119,25 @@ fn x11_layout(
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    let mapped = map_x11_layout(&monitors, capture)?;
-    Some(
-        mapped
-            .into_iter()
-            .map(|(i, slice)| {
-                let m = monitors[i];
-                let desktop = DesktopRect {
-                    origin: (m.x, m.y),
-                    size: (m.width, m.height),
-                };
-                (handles[i].clone(), MonitorRegion { desktop, slice })
-            })
-            .collect(),
-    )
+    let layout = x11_capture_layout(&monitors, capture)?;
+    let slices = layout.slices.iter().map(|&(_, slice)| slice).collect();
+    let mut placed = Vec::new();
+    if layout.can_place_overlays {
+        for (i, slice) in layout.slices {
+            let m = monitors[i];
+            let desktop = DesktopRect {
+                origin: (m.x, m.y),
+                size: (m.width, m.height),
+            };
+            placed.push((handles[i].clone(), MonitorRegion { desktop, slice }));
+        }
+    }
+    Some(Layout {
+        overview_can_capture_monitor: single || placed.len() == 1,
+        slices,
+        monitors: placed,
+        transform: Some(CaptureTransform::root_pixels(capture)),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +202,35 @@ mod tests {
         toolbar::Action,
         view::View,
     };
+
+    #[test]
+    fn oversized_root_keeps_the_gap_out_of_the_fitted_overview() {
+        let output = |x| PixelMonitor {
+            x,
+            y: 0,
+            width: 1000,
+            height: 600,
+        };
+        let capture = (2300, 600);
+        let layout = x11_capture_layout(&[output(0), output(1200)], capture).unwrap();
+        assert!(!layout.can_place_overlays);
+        let mut overlay = Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE);
+        let frame = PixelRect::new(700, 100, 1500, 300).unwrap();
+        overlay.set_windows(
+            vec![snag_core::overlay::WindowFrame {
+                rect: frame,
+                stack: 0.into(),
+            }],
+            layout.slices.into_iter().map(|(_, rect)| rect).collect(),
+        );
+        overlay.pointer_moved(Point { x: 1100., y: 200. });
+        assert_eq!(overlay.cursor(), snag_core::overlay::Cursor::Crosshair);
+        overlay.pointer_moved(Point { x: 850., y: 200. });
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), Some(frame));
+        assert!(x11_capture_layout(&[], capture).is_none());
+    }
 
     #[test]
     fn grabbed_motion_uses_the_destination_monitor_and_its_last_pixels() {

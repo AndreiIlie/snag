@@ -13,7 +13,7 @@ x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
     Atoms: AtomsCookie {
         _NET_CLIENT_LIST_STACKING, _NET_CURRENT_DESKTOP, _NET_WM_DESKTOP,
-        _NET_FRAME_EXTENTS, _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SHADED,
+        _NET_FRAME_EXTENTS, _GTK_FRAME_EXTENTS, _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SHADED,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_UTILITY, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_WINDOW_TYPE_TOOLBAR, _NET_WM_WINDOW_TYPE_MENU, _NET_WM_WINDOW_TYPE_SPLASH,
@@ -69,16 +69,16 @@ pub(super) fn read(deadline: Instant) -> Option<Vec<NativeFrame>> {
         .ok()?;
     let clients = values(list.reply().ok()?, AtomEnum::WINDOW)?;
     let current = desktop(&values(current.reply().ok()?, AtomEnum::CARDINAL)?)?;
-    collect_frames(
-        clients.into_iter().map(|window| {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            Client::read(&conn, root, window, &a)
-        }),
-        current,
-        &a,
-    )
+    // Send all clients' requests before reading the first reply. Remote and
+    // busy displays then pay a round trip per batch instead of per window.
+    let mut replies = Vec::with_capacity(clients.len());
+    for window in clients {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        replies.push(Client::request(&conn, root, window, &a)?);
+    }
+    collect_frames(replies.into_iter().map(|reply| reply()), current, &a)
 }
 
 struct Client {
@@ -89,11 +89,16 @@ struct Client {
     origin: (i16, i16),
     size: (u16, u16),
     extents: [u32; 4],
+    shadow: [u32; 4],
 }
 
 impl Client {
-    fn read(conn: &RustConnection, root: Window, window: Window, a: &Atoms) -> Option<Self> {
-        // Issue the requests together so each window costs one round trip.
+    fn request<'a>(
+        conn: &'a RustConnection,
+        root: Window,
+        window: Window,
+        a: &'a Atoms,
+    ) -> Option<impl FnOnce() -> Option<Self> + 'a> {
         let attr = conn.get_window_attributes(window).ok()?;
         let geometry = conn.get_geometry(window).ok()?;
         let position = conn.translate_coordinates(window, root, 0, 0).ok()?;
@@ -102,28 +107,37 @@ impl Client {
         let types = property(a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 64)?;
         let states = property(a._NET_WM_STATE, AtomEnum::ATOM, 64)?;
         let extents = property(a._NET_FRAME_EXTENTS, AtomEnum::CARDINAL, 4)?;
-
-        let attr = attr.reply().ok()?;
-        let geometry = geometry.reply().ok()?;
-        let position = position.reply().ok()?;
-        let extents = values(extents.reply().ok()?, AtomEnum::CARDINAL)?;
-        let extents = if extents.is_empty() {
-            [u32::from(geometry.border_width); 4]
-        } else {
-            extents.try_into().ok()?
-        };
-        Some(Self {
-            viewable: attr.map_state == MapState::VIEWABLE
-                && !attr.override_redirect
-                && attr.class == WindowClass::INPUT_OUTPUT
-                && position.same_screen
-                && geometry.root == root,
-            desktop: desktop(&values(desk.reply().ok()?, AtomEnum::CARDINAL)?)?,
-            types: values(types.reply().ok()?, AtomEnum::ATOM)?,
-            states: values(states.reply().ok()?, AtomEnum::ATOM)?,
-            origin: (position.dst_x, position.dst_y),
-            size: (geometry.width, geometry.height),
-            extents,
+        let shadow = property(a._GTK_FRAME_EXTENTS, AtomEnum::CARDINAL, 4)?;
+        Some(move || {
+            let attr = attr.reply().ok()?;
+            let geometry = geometry.reply().ok()?;
+            let position = position.reply().ok()?;
+            let shadow = values(shadow.reply().ok()?, AtomEnum::CARDINAL)?;
+            let shadow = if shadow.is_empty() {
+                [0; 4]
+            } else {
+                shadow.try_into().ok()?
+            };
+            let extents = values(extents.reply().ok()?, AtomEnum::CARDINAL)?;
+            let extents = if extents.is_empty() {
+                [u32::from(geometry.border_width); 4]
+            } else {
+                extents.try_into().ok()?
+            };
+            Some(Self {
+                viewable: attr.map_state == MapState::VIEWABLE
+                    && !attr.override_redirect
+                    && attr.class == WindowClass::INPUT_OUTPUT
+                    && position.same_screen
+                    && geometry.root == root,
+                desktop: desktop(&values(desk.reply().ok()?, AtomEnum::CARDINAL)?)?,
+                types: values(types.reply().ok()?, AtomEnum::ATOM)?,
+                states: values(states.reply().ok()?, AtomEnum::ATOM)?,
+                origin: (position.dst_x, position.dst_y),
+                size: (geometry.width, geometry.height),
+                extents,
+                shadow,
+            })
         })
     }
 }
@@ -186,8 +200,12 @@ fn collect_frames(
         {
             continue;
         }
-        let [left, right, top, bottom] = client.extents.map(f64::from);
+        // The server adds its frame outside the client. GTK reports padding
+        // inside the client that contains only the shadow and resize handles.
+        let [left, right, top, bottom] =
+            std::array::from_fn(|i| f64::from(client.extents[i]) - f64::from(client.shadow[i]));
         frames.push(NativeFrame {
+            original_center: None,
             x: f64::from(client.origin.0) - left,
             y: f64::from(client.origin.1) - top,
             width: f64::from(client.size.0) + left + right,
@@ -202,6 +220,54 @@ fn collect_frames(
 mod tests {
     use super::*;
     use snag_core::{geometry::PixelRect, monitor::CaptureTransform};
+
+    #[test]
+    fn gtk_shadow_leaves_the_neighbour_selectable_and_the_visible_frame_keeps_its_center() {
+        use snag_core::{
+            geometry::{Point, ScaleFactor},
+            overlay::Overlay,
+            view::View,
+        };
+        let size = (400, 300);
+        let client = || Client {
+            viewable: true,
+            desktop: None,
+            types: vec![],
+            states: vec![],
+            origin: (-80, 50),
+            size: (240, 100),
+            extents: [0; 4],
+            shadow: [0; 4],
+        };
+        let clients = [
+            client(),
+            Client {
+                origin: (25, 50),
+                size: (195, 100),
+                shadow: [18, 8, 4, 6],
+                extents: [1, 2, 1, 2],
+                ..client()
+            },
+        ];
+        let frames: Vec<_> = collect_frames(clients.into_iter().map(Some), None, &Atoms::default())
+            .unwrap()
+            .into_iter()
+            .map(|f| f.mapped(CaptureTransform::root_pixels(size)).unwrap())
+            .collect();
+        // The back window is clipped to 0..160, but its original center is 40.
+        // At that point the front window contains only transparent padding.
+        for (point, expected) in [
+            (Point { x: 40., y: 100. }, PixelRect::new(0, 50, 160, 150)),
+            (Point { x: 128., y: 99. }, PixelRect::new(42, 53, 214, 146)),
+        ] {
+            let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
+            overlay.set_windows_with_centers(frames.clone(), vec![]);
+            overlay.pointer_moved(point);
+            overlay.press();
+            overlay.release();
+            assert_eq!(overlay.crop(), expected);
+        }
+    }
 
     #[test]
     fn visible_frames_keep_root_stacking_and_asymmetric_decorations() {
@@ -220,6 +286,7 @@ mod tests {
             origin: (3, 5),
             size: (100, 90),
             extents: [8, 2, 20, 1],
+            shadow: [0; 4],
         };
         let clients = [
             normal(),

@@ -7,6 +7,7 @@ mod x11;
 
 use crate::session::Session;
 use snag_core::{
+    geometry::{PixelPoint, Point},
     monitor::CaptureTransform,
     overlay::{WindowFrame, WindowStack},
 };
@@ -27,15 +28,24 @@ pub(super) struct NativeFrame {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Center of the full frame if the provider clipped it to an output.
+    pub original_center: Option<Point>,
     pub stack: WindowStack,
 }
 
 impl NativeFrame {
-    fn mapped(self, transform: CaptureTransform) -> Option<WindowFrame> {
-        Some(WindowFrame {
-            rect: transform.rect(self.x, self.y, self.width, self.height)?,
-            stack: self.stack,
-        })
+    fn mapped(self, transform: CaptureTransform) -> Option<(WindowFrame, PixelPoint)> {
+        let center = self.original_center.unwrap_or(Point {
+            x: self.x + self.width / 2.0,
+            y: self.y + self.height / 2.0,
+        });
+        Some((
+            WindowFrame {
+                rect: transform.rect(self.x, self.y, self.width, self.height)?,
+                stack: self.stack,
+            },
+            transform.point(center)?,
+        ))
     }
 
     #[cfg(test)]
@@ -128,7 +138,7 @@ pub(super) fn snapshot(
     session: Session,
     transform: CaptureTransform,
     deadline: Instant,
-) -> Vec<WindowFrame> {
+) -> Vec<(WindowFrame, PixelPoint)> {
     let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let provider = Provider::for_session(session, &desktop, |key| {
         env::var_os(key).is_some_and(|value| !value.is_empty())

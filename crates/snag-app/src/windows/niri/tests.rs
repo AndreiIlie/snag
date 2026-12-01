@@ -107,6 +107,13 @@ fn scrolled_tiles_clip_before_translation_and_hidden_tabs_stay_unselectable() {
     assert_eq!(found.len(), 3);
     let tile = found.iter().find(|w| w.x == -200.).unwrap();
     assert_eq!((tile.y, tile.width, tile.height), (-5.75, 59.75, 45.5));
+    assert_eq!(
+        tile.original_center,
+        Some(snag_core::geometry::Point {
+            x: -190.375,
+            y: 17.
+        })
+    );
     let tab = found.iter().find(|w| w.x == -130.).unwrap();
     assert_eq!((tab.width, tab.height), (55., 50.));
     let float = found.iter().find(|w| w.x == -19.5).unwrap();
