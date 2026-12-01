@@ -63,6 +63,8 @@ X11 captures directly. The interactive save dialog uses the FileChooser portal o
 
 Drag to select the area to keep. Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. The toolbar has a button to copy all screens and adds a monitor button when Snag displays separate monitor windows. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
 
+When Snag runs without a terminal, such as from a launcher or shortcut, a failed capture also shows a desktop notification.
+
 ## Configuration
 
 Create `$XDG_CONFIG_HOME/snag/config.toml`, or `~/.config/snag/config.toml` when using the default config directory. All settings are optional.
