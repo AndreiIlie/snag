@@ -30,11 +30,17 @@ impl Reply {
         )?;
         // A full Linux Unix-socket listen queue can block even a local connect.
         connect(&fd, &SocketAddrUnix::new(path)?)?;
-        let mut stream = UnixStream::from(fd);
+        let stream = UnixStream::from(fd);
         stream.set_nonblocking(false)?;
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
-        stream.write_all(request)?;
-        Ok(Self { stream, deadline })
+        let mut reply = Self { stream, deadline };
+        reply.send(request)?;
+        Ok(reply)
+    }
+
+    pub(super) fn send(&mut self, request: &[u8]) -> io::Result<()> {
+        self.stream
+            .set_write_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.write_all(request)
     }
 }
 

@@ -1,4 +1,5 @@
 mod hyprland;
+mod niri;
 mod socket;
 mod sway;
 mod x11;
@@ -116,7 +117,8 @@ impl Provider {
             Self::X11 => x11::read(deadline),
             Self::Sway => sway::read(deadline),
             Self::Hyprland => hyprland::read(deadline),
-            Self::Niri | Self::Gnome => None,
+            Self::Niri => niri::read(deadline),
+            Self::Gnome => None,
         }
     }
 }
