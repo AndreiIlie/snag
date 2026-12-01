@@ -143,6 +143,10 @@ impl<'tree> Fullscreen<'tree> {
         })
     }
 
+    pub(super) fn has_ordinary_layout(&self, workspace: usize) -> bool {
+        !self.global && !self.active.contains_key(&workspace)
+    }
+
     pub(super) fn has_local_fullscreen(&self, workspace: usize) -> bool {
         !self.global && self.active.contains_key(&workspace)
     }

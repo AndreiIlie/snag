@@ -1,7 +1,9 @@
 mod fullscreen;
+mod scene;
 
 use super::{NativeFrame, WindowStack, socket::Reply};
 use fullscreen::{Fullscreen, WindowProperties};
+use scene::Scene;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{cell::LazyCell, env, io::Read, path::Path, time::Instant};
 
@@ -30,7 +32,7 @@ fn read_from(path: &Path, deadline: Instant) -> Option<Vec<NativeFrame>> {
         query::<Vec<Seat>>(path, GET_SEATS, seat_deadline)
             .is_some_and(|seats| matches!(seats.as_slice(), [seat] if seat.name == "seat0"))
     });
-    frames(tree, &|| *single_seat)
+    frames(tree, &|| *single_seat, deadline)
 }
 
 fn query<T: DeserializeOwned>(path: &Path, command: u32, deadline: Instant) -> Option<T> {
@@ -112,9 +114,13 @@ impl Node {
 
     fn frame(&self, stack: WindowStack, bars: usize) -> Option<NativeFrame> {
         let r = self.rect.as_ref()?;
-        let title = f64::from(self.deco_rect.as_ref()?.height) * bars as f64;
+        let title = if bars == 0 || r.width <= 0 {
+            0.
+        } else {
+            f64::from(self.deco_rect.as_ref()?.height) * bars as f64
+        };
         let height = f64::from(r.height) + title;
-        (r.width > 0 && height > 0.).then(|| NativeFrame {
+        Some(NativeFrame {
             original_center: None,
             x: r.x.into(),
             y: f64::from(r.y) - title,
@@ -148,88 +154,25 @@ impl Node {
         single_seat().then_some(child)
     }
 
-    // In a split Sway advances by the fullscreen child's current size plus an
-    // unreported, nonnegative gap. Later siblings can paint past the split.
-    fn following_sibling_area(
-        &self,
-        bars: usize,
-        through_fullscreen: &[Node],
-        stack: WindowStack,
-    ) -> Option<NativeFrame> {
-        let (fullscreen, preceding) = through_fullscreen.split_last()?;
-        let size = fullscreen.rect.as_ref()?;
-        let mut area = self.frame(stack.possibly_hidden(), bars)?;
-        let (x, y) = if let Some(previous) = preceding.last() {
-            let frame = previous.frame(stack, 1)?;
-            (frame.x + frame.width, frame.y + frame.height)
-        } else {
-            (area.x, area.y)
-        };
-        // The capture transform clips this strip to the visible desktop.
-        if self.layout.as_deref() == Some("splith") {
-            area.x = x + f64::from(size.width);
-            area.width = f64::from(i32::MAX) - area.x;
-        } else {
-            area.y = y + f64::from(size.height);
-            area.height = f64::from(i32::MAX) - area.y;
-        }
-        Some(area)
-    }
-
-    // The scene lays out the float at its own rank, then reparents the workspace
-    // fullscreen node independently of which branch is active in the float.
-    fn floating_split_frames(
-        &self,
-        stack: WindowStack,
-        bars: usize,
-        single_seat: &dyn Fn() -> bool,
-        out: &mut Vec<NativeFrame>,
-    ) -> Option<()> {
-        if self.visible.is_some() {
-            out.push(self.frame(stack, bars)?);
-            return Some(());
-        }
-        let children = match self.layout.as_deref() {
-            Some("splith" | "splitv") => Some(self.nodes.as_slice()),
-            Some("tabbed" | "stacked") => self.active_tab(single_seat).map(std::slice::from_ref),
-            _ => None,
-        };
-        let (children, stack) = match children {
-            Some(children) => (children, stack),
-            None => {
-                let blocker = stack.possibly_hidden();
-                if let Some(frame) = self.frame(blocker, bars) {
-                    out.push(frame);
-                    return Some(());
-                }
-                (self.nodes.as_slice(), blocker)
-            }
-        };
-        let child_bars = self.titlebars(self.nodes.len());
-        for (index, child) in children.iter().enumerate() {
-            if child.fullscreen_mode != 0 {
-                if index + 1 < children.len()
-                    && matches!(self.layout.as_deref(), Some("splith" | "splitv"))
-                {
-                    out.push(self.following_sibling_area(bars, &children[..=index], stack)?);
-                    break;
-                }
-                continue;
-            }
-            child.floating_split_frames(stack, child_bars, single_seat, out)?;
-        }
-        Some(())
-    }
-
     fn children(
         &self,
         stack: WindowStack,
         workspace: usize,
         fullscreen: &Fullscreen,
-        single_seat: &dyn Fn() -> bool,
-        out: &mut Vec<NativeFrame>,
+        parent_bars: usize,
+        workspace_gap: bool,
+        scene: &mut Scene,
     ) -> Option<()> {
         for (floating, children) in [(false, &self.nodes), (true, &self.floating_nodes)] {
+            if !floating
+                && self.has_collapsed_split_child()
+                && fullscreen.has_ordinary_layout(workspace)
+                && self.has_visible_view()
+                && let Some(frame) = self.frame(stack, parent_bars)
+            {
+                scene.layout(self, frame, workspace_gap)?;
+                continue;
+            }
             let bars = self.titlebars(children.len());
             for (index, child) in children.iter().enumerate() {
                 if child.visible == Some(false)
@@ -248,21 +191,27 @@ impl Node {
                     stack
                 };
                 match child.visible {
-                    Some(_) => out.push(child.frame(stack, bars)?),
-                    None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
-                        return None;
-                    }
+                    Some(_) => scene.push(child.frame(stack, bars)?),
                     None if floating
                         && self.kind == "workspace"
                         && child.fullscreen_mode == 0
                         && fullscreen.has_local_fullscreen(workspace) =>
                     {
-                        if let Some(fs) = child.fullscreen_descendant(1) {
-                            fs.floating_split_frames(FULLSCREEN_LAYER.into(), 0, single_seat, out)?;
-                        }
-                        child.floating_split_frames(stack, bars, single_seat, out)?;
+                        scene.fullscreen_in_float(child, !self.is_tab_group())?;
+                        scene.layout(child, child.frame(stack, bars)?, true)?;
                     }
-                    None => child.children(stack, workspace, fullscreen, single_seat, out)?,
+                    None if child.rect.is_some() && !scene::painted(child.frame(stack, bars)?) => {}
+                    None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
+                        return None;
+                    }
+                    None => child.children(
+                        stack,
+                        workspace,
+                        fullscreen,
+                        bars,
+                        floating || (workspace_gap && !self.is_tab_group()),
+                        scene,
+                    )?,
                 }
             }
         }
@@ -270,16 +219,20 @@ impl Node {
     }
 }
 
-fn frames(root: Node, single_seat: &dyn Fn() -> bool) -> Option<Vec<NativeFrame>> {
+fn frames(
+    root: Node,
+    single_seat: &dyn Fn() -> bool,
+    deadline: Instant,
+) -> Option<Vec<NativeFrame>> {
     if root.kind != "root" {
         return None;
     }
-    let mut frames = Vec::new();
+    let mut scene = Scene::new(&root, single_seat, deadline);
     let fullscreen = Fullscreen::from_tree(&root);
     for (index, (_, workspace)) in root.workspaces().enumerate() {
-        workspace.children(0.into(), index, &fullscreen, single_seat, &mut frames)?;
+        workspace.children(0.into(), index, &fullscreen, 0, true, &mut scene)?;
     }
-    Some(frames)
+    Some(scene.frames)
 }
 
 #[cfg(test)]
@@ -288,7 +241,11 @@ mod tests {
     use serde_json::{Value, json};
 
     fn read_tree(reply: impl Read) -> Option<Vec<NativeFrame>> {
-        frames(read_reply(reply, GET_TREE)?, &|| false)
+        frames(read_reply(reply, GET_TREE)?, &|| false, test_deadline())
+    }
+
+    fn test_deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(2)
     }
 
     fn packet(tree: Value) -> Vec<u8> {
@@ -619,7 +576,7 @@ mod tests {
         // The entire split is above this earlier float on its workspace.
         let mut lower = leaf(50, 100, 520, 200, false);
         lower["type"] = json!("floating_con");
-        json!({"type":"root","nodes":[
+        json!({"type":"root","rect":{"x":0,"y":0,"width":800,"height":400},"nodes":[
             {"type":"output","current_workspace":"left","nodes":[
                 {"type":"workspace","name":"left","nodes":[fullscreen],"floating_nodes":[lower,split]}]},
             {"type":"output","current_workspace":"right","nodes":[
@@ -631,11 +588,17 @@ mod tests {
     fn floating_split_children_keep_their_parent_order_across_outputs() {
         use snag_core::geometry::PixelRect;
         let mut tree = floating_split_tree();
+        // An old 30-pixel gap does not constrain the current scene gap.
+        let second = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1]["nodes"][1]["rect"];
+        second["x"] = json!(530);
+        second["width"] = json!(170);
         let frames = read_tree(&packet(tree.clone())[..]).unwrap();
-        assert_eq!(
-            select(frames.clone(), 600, 200, false),
-            PixelRect::new(500, 100, 700, 300)
-        );
+        for x in [510, 600, 720] {
+            assert_eq!(
+                select(frames.clone(), x, 200, true),
+                PixelRect::new(x, 200, x + 20, 220)
+            );
+        }
         assert_eq!(
             select(frames.clone(), 450, 200, false),
             PixelRect::new(50, 100, 500, 300)
@@ -718,6 +681,151 @@ mod tests {
     }
 
     #[test]
+    fn zero_sized_panes_leave_other_windows_and_the_first_painted_pane_selectable() {
+        use snag_core::geometry::PixelRect;
+        let mut tree = floating_split_tree();
+        let zero = json!({"type":"con", "visible":false,
+            "rect":{"x":50,"y":110,"width":0,"height":-10}, "deco_rect":{"height":10}});
+        let right = &mut tree["nodes"][1]["nodes"][0];
+        right["layout"] = json!("splith");
+        right["rect"] = json!({"x":400,"y":0,"width":400,"height":400});
+        right["nodes"][0]["rect"] = json!({"x":430,"y":0,"width":370,"height":400});
+        let mut tiled_zero = zero.clone();
+        tiled_zero["visible"] = json!(true);
+        tiled_zero["rect"]["x"] = json!(400);
+        tiled_zero["rect"]["y"] = json!(10);
+        right["nodes"].as_array_mut().unwrap().insert(0, tiled_zero);
+        let split = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+        let mut first = split["nodes"][0].clone();
+        split["layout"] = json!("splitv");
+        split["rect"]["height"] = json!(50);
+        let mut panes = vec![zero.clone(); 5];
+        let mut last = first.clone();
+        last["rect"] = split["rect"].clone();
+        panes.push(last);
+        split["nodes"] = json!(panes);
+        let frames = read_tree(&packet(tree.clone())[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 200, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+        assert_eq!(
+            select(frames.clone(), 550, 125, false),
+            PixelRect::new(50, 100, 700, 150)
+        );
+        assert_eq!(
+            select(frames, 585, 200, false),
+            PixelRect::new(400, 0, 770, 400)
+        );
+
+        let split = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+        split["layout"] = json!("splith");
+        split["rect"]["height"] = json!(200);
+        // The zero-sized predecessor consumed no space or gap in the scene.
+        first["rect"]["x"] = json!(80);
+        split["nodes"] = json!([zero, first]);
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(
+            select(frames, 450, 200, false),
+            PixelRect::new(50, 100, 500, 300)
+        );
+    }
+
+    #[test]
+    fn vertical_gap_can_move_a_pane_above_or_below_its_reported_position() {
+        use snag_core::geometry::PixelRect;
+        let mut tree = floating_split_tree();
+        let split = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+        split["layout"] = json!("splitv");
+        split["rect"] = json!({"x":280,"y":-60,"width":200,"height":400});
+        split["nodes"][0]["rect"] = json!({"x":280,"y":-60,"width":200,"height":200});
+        split["nodes"][1]["rect"] = json!({"x":280,"y":170,"width":200,"height":170});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        for y in [150, 365] {
+            assert_eq!(
+                select(frames.clone(), 450, y, true),
+                PixelRect::new(450, y, 470, y + 20)
+            );
+        }
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
+        );
+    }
+
+    #[test]
+    fn nested_splits_share_one_gap_on_both_axes() {
+        use snag_core::geometry::PixelRect;
+        let mut tree = floating_split_tree();
+        let branch = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1]["nodes"][1];
+        branch["rect"]["width"] = json!(50);
+        let mut top = branch.clone();
+        top["rect"]["height"] = json!(80);
+        let mut bottom = top.clone();
+        bottom["rect"]["y"] = json!(180);
+        bottom["rect"]["height"] = json!(120);
+        *branch = json!({"type":"con","layout":"splitv","rect":branch["rect"],
+            "deco_rect":{"height":0},"nodes":[top,bottom]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        // A 50-pixel gap puts the bottom pane at (550, 230). No single gap
+        // puts that pane over the neighboring tile's center at (600, 200).
+        assert_eq!(
+            select(frames.clone(), 580, 250, true),
+            PixelRect::new(580, 250, 600, 270)
+        );
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
+        );
+    }
+
+    #[test]
+    fn unknown_tabs_and_stacks_cover_only_the_branches_that_can_paint() {
+        use snag_core::geometry::PixelRect;
+        for layout in ["tabbed", "stacked"] {
+            let mut tree = floating_split_tree();
+            let workspace = &mut tree["nodes"][0]["nodes"][0];
+            let fs = workspace["nodes"].as_array_mut().unwrap().pop().unwrap();
+            let split = &mut workspace["floating_nodes"][1];
+            let group = json!({"x":200,"y":100,"width":300,"height":200});
+            let titles = if layout == "stacked" { 20 } else { 10 };
+            let mut other = split["nodes"][0].clone();
+            other["rect"] = json!({"x":200,"y":100+titles,"width":300,"height":200-titles});
+            other["deco_rect"]["height"] = json!(10);
+            other["id"] = json!(7);
+            let mut sibling = other.clone();
+            sibling["rect"] = json!({"x":300,"y":100+titles,"width":200,"height":200-titles});
+            sibling["deco_rect"]["height"] = json!(0);
+            let branch = json!({"x":200,"y":100+2*titles,"width":300,"height":200-2*titles});
+            *split = json!({"type":"floating_con","layout":layout,"rect":group,"deco_rect":{"height":0},
+                "focus":[8,7],"nodes":[other,{"type":"con","id":8,"layout":"splith","rect":branch,
+                    "deco_rect":{"height":10},"nodes":[fs,sibling]}]});
+            // This earlier float is exposed between the group and the shifted pane.
+            workspace["floating_nodes"][0]["rect"]["width"] = json!(650);
+            for known in [false, true] {
+                let tree = read_reply(&packet(tree.clone())[..], GET_TREE).unwrap();
+                let frames = frames(tree, &|| known, test_deadline()).unwrap();
+                assert_eq!(
+                    select(frames.clone(), 200, 200, false),
+                    PixelRect::new(0, 0, 400, 400)
+                );
+                if !known {
+                    assert_eq!(
+                        select(frames.clone(), 550, 200, false),
+                        PixelRect::new(50, 100, 700, 300)
+                    );
+                }
+                let crop = if known {
+                    PixelRect::new(600, 100 + titles, 800, 300)
+                } else {
+                    PixelRect::new(700, 200, 720, 220)
+                };
+                assert_eq!(select(frames, 700, 200, !known), crop);
+            }
+        }
+    }
+
+    #[test]
     fn nested_tabs_and_stacks_use_the_active_child_or_leave_its_area_manual() {
         use crate::tests::TempDir;
         use rustix::net::sockopt::{Timeout, set_socket_timeout};
@@ -732,17 +840,19 @@ mod tests {
                 Some(json!([{"name":"seat0"},{"name":"seat1"}])),
                 true,
             ),
+            ("stacked", Some(json!({})), true),
             ("stacked", None, true),
         ] {
             let mut tree = floating_split_tree();
-            let branch = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1]["nodes"][1];
-            let mut inactive = branch.clone();
+            let branch = &mut tree["nodes"][0]["nodes"][0]["floating_nodes"][1];
+            let mut inactive = branch["nodes"][0].clone();
+            inactive["rect"] = branch["rect"].clone();
             inactive["id"] = json!(41);
-            let mut top = branch.clone();
+            let mut top = inactive.clone();
             top["rect"]["height"] = json!(100);
             let mut bottom = top.clone();
             bottom["rect"]["y"] = json!(200);
-            *branch = json!({"type":"con","layout":layout,"rect":branch["rect"],
+            *branch = json!({"type":"floating_con","layout":layout,"rect":branch["rect"],
                 "deco_rect":{"height":0},"focus":if seats.is_some() { vec![42,41] } else { vec![] },
                 "nodes":[inactive,{"type":"con","id":42,"layout":"splitv","nodes":[top,bottom]}]});
 
@@ -770,11 +880,11 @@ mod tests {
                 PixelRect::new(0, 0, 400, 400)
             );
             let expected = if manual {
-                PixelRect::new(600, 150, 620, 170)
+                PixelRect::new(550, 150, 570, 170)
             } else {
-                PixelRect::new(500, 100, 700, 200)
+                PixelRect::new(50, 100, 700, 200)
             };
-            assert_eq!(select(frames, 600, 150, manual), expected);
+            assert_eq!(select(frames, 550, 150, manual), expected);
         }
     }
 }
