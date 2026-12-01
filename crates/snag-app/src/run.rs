@@ -202,10 +202,10 @@ pub(crate) fn write_file_with(
     };
     let (mut temp, mut file) = create_temp(dir, existing.is_some())?;
     write(&mut file)?;
-    file.sync_all()?;
     if let Some((existing, meta)) = existing {
         copy_access(&existing, &meta, &file)?;
     }
+    file.sync_all()?;
     drop(file);
     fs::rename(&temp.path, path)?;
     temp.keep = true;
@@ -247,15 +247,14 @@ fn create_temp(dir: &Path, owner_only: bool) -> io::Result<(TempFile, File)> {
 const ACCESS_ACL: &str = "system.posix_acl_access";
 
 /// Gives a staged replacement the replaced file's group, access ACL and mode.
-/// When the group or ACL cannot be copied, it drops the access they governed
-/// instead, so the replacement never grants more than the original did.
+/// When the group or ACL cannot be copied, only the owner keeps access, so
+/// the replacement never grants more than the original did.
 fn copy_access(existing: &File, meta: &Metadata, staged: &File) -> io::Result<()> {
     let group_matched =
         staged.metadata()?.gid() == meta.gid() || fchown(staged, None, Some(meta.gid())).is_ok();
     let mode = meta.mode() & 0o777;
     let mode = match access_acl(existing) {
         Ok(None) if group_matched => mode,
-        Ok(None) => mode & 0o707,
         Ok(Some(acl))
             if group_matched
                 && rustix::fs::fsetxattr(staged, ACCESS_ACL, &acl, XattrFlags::empty()).is_ok() =>

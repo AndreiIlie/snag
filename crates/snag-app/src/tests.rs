@@ -719,7 +719,13 @@ fn save_writes_devices_and_symlink_targets_in_place() {
 fn save_keeps_the_access_acl_of_the_replaced_file() {
     use rustix::{fs::XattrFlags, io::Errno};
     const ACCESS_ACL: &str = "system.posix_acl_access";
+    const DEFAULT_ACL: &str = "system.posix_acl_default";
     let dir = TempDir::new();
+    // Files must not inherit an access ACL from a default ACL on TMPDIR.
+    match rustix::fs::removexattr(&dir.0, DEFAULT_ACL) {
+        Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+        Err(e) => panic!("could not clear the default ACL: {e}"),
+    }
     let path = dir.0.join("shot.png");
     fs::write(&path, b"old").unwrap();
     // Permissions of user::, group::, mask:: and other:: entries.
@@ -749,13 +755,7 @@ fn save_keeps_the_access_acl_of_the_replaced_file() {
     let plain = dir.0.join("plain.png");
     fs::write(&plain, b"old").unwrap();
     let default = encode([6, 4, 4, 0]);
-    rustix::fs::setxattr(
-        &dir.0,
-        "system.posix_acl_default",
-        &default,
-        XattrFlags::empty(),
-    )
-    .unwrap();
+    rustix::fs::setxattr(&dir.0, DEFAULT_ACL, &default, XattrFlags::empty()).unwrap();
     save_png(&plain, b"new").unwrap();
     let inherited = rustix::fs::getxattr(&plain, ACCESS_ACL, &mut copied);
     assert_eq!(inherited, Err(Errno::NODATA));
