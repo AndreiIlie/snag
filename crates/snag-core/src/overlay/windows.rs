@@ -526,6 +526,46 @@ mod tests {
     }
 
     #[test]
+    fn gap_button_centers_in_the_full_exposed_strip_and_selects_the_tile() {
+        use crate::monitor::CaptureTransform;
+        let size = (800, 400);
+        let outputs = [rect(0, 0, 400, 400), rect(400, 0, 800, 400)];
+        let tile = outputs[1];
+        for (origin, steps, pointer, target) in [
+            (at(550, 0), (1, 0), at(20, 200), at(75, 200)),
+            (at(400, 150), (0, 1), at(200, 20), at(200, 75)),
+        ] {
+            let monitors =
+                outputs.map(|r| (View::slice(size, r, (400, 400)).unwrap(), ScaleFactor::ONE));
+            let mut overlay = Overlay::new_monitors(monitors.into())
+                .unwrap()
+                .with_accept_on_select(Some(Action::Copy));
+            let pane = GapPane::new(
+                CaptureTransform::root_pixels(size),
+                origin,
+                (400., 400.),
+                steps,
+                1.into(),
+            )
+            .unwrap();
+            let frame = WindowFrame {
+                rect: tile,
+                stack: 0.into(),
+            };
+            overlay.set_windows_with_gaps(vec![(frame, center(tile))], vec![pane], outputs.into());
+            // Pointer events and button edges are local to the right display.
+            overlay.pointer_moved_at(1, pointer);
+            let hover = overlay.hover.unwrap();
+            let [l, t, r, b] = hover.button_edges(1, overlay.view_at(1)).unwrap();
+            assert_eq!(at(((l + r) / 2) as u32, ((t + b) / 2) as u32), target);
+            assert!(!overlay.pointer_moved_at(1, target));
+            overlay.press();
+            assert_eq!(overlay.release(), (true, Some(Action::Copy)));
+            assert_eq!(overlay.crop(), Some(tile));
+        }
+    }
+
+    #[test]
     fn diagonal_gap_occlusion_stays_compact_and_the_exposed_button_stays_put() {
         use crate::monitor::CaptureTransform;
         let size = (7680, 2160);

@@ -127,15 +127,31 @@ pub(super) fn clear_path(a: Point, b: Point, covered: impl Fn(PixelRect) -> bool
         || (!covered(vertical(a)) && !covered(horizontal(b)))
 }
 
-/// Find a clear button area without rasterizing the pane's possible positions.
-/// Prefer a reachable open half, descending toward the known clear pixel when
-/// both halves may be covered. Each split halves the remaining search area.
+// Once an extension hits a pane, every longer extension in that direction
+// also hits it. Search for the first clear start and the last clear end.
+fn extend_span(
+    span: std::ops::Range<u32>,
+    bounds: std::ops::Range<u32>,
+    covered: impl Fn(u32, u32) -> bool,
+) -> (u32, u32) {
+    let start = first_true(bounds.start.into(), span.start.into(), |x| {
+        !covered(x as u32, span.end)
+    }) as u32;
+    let end = first_true(span.end.into(), bounds.end.into(), |x| {
+        covered(start, x as u32 + 1)
+    }) as u32;
+    (start, end)
+}
+
+/// Find a reachable clear subdivision, then expand it to the exposed edges
+/// before centering the button. No possible pane positions are rasterized.
 pub(super) fn gap_free_part(
-    mut part: PixelRect,
+    bounds: PixelRect,
     pointer: Point,
     covered: impl Fn(PixelRect) -> bool,
 ) -> PixelRect {
-    loop {
+    let mut part = bounds;
+    let clear = loop {
         let (l, t, r, b) = (part.left(), part.top(), part.right(), part.bottom());
         let (first, second) = if part.width() >= part.height() {
             let x = l + part.width() / 2;
@@ -151,13 +167,24 @@ pub(super) fn gap_free_part(
             (second, first)
         };
         if !covered(near) {
-            return near;
+            break near;
         }
         if !covered(far) && clear_path(pointer, center(far).into(), &covered) {
-            return far;
+            break far;
         }
         part = near;
-    }
+    };
+    let (left, right) = extend_span(
+        clear.left()..clear.right(),
+        bounds.left()..bounds.right(),
+        |l, r| covered(PixelRect::new(l, clear.top(), r, clear.bottom()).unwrap()),
+    );
+    let (top, bottom) = extend_span(
+        clear.top()..clear.bottom(),
+        bounds.top()..bounds.bottom(),
+        |t, b| covered(PixelRect::new(left, t, right, b).unwrap()),
+    );
+    PixelRect::new(left, top, right, bottom).unwrap()
 }
 
 #[cfg(test)]
