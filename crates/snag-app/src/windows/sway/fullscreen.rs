@@ -133,16 +133,13 @@ impl<'tree> Fullscreen<'tree> {
             None if candidates().any(|window| window.is_none()) => None, // Native parent links are unreported.
             _ => Some(false),
         };
-        let stack = match (related, self.smart_popups) {
-            (Some(false), _) | (_, Some(false)) => return visible.then_some(ordinary),
-            (Some(true), Some(true)) => return Some(raised),
+        // An active workspace's float still paints above tiles on other outputs
+        // even when GET_TREE reports it hidden behind its local fullscreen window.
+        Some(match (related, self.smart_popups) {
+            (Some(false), _) | (_, Some(false)) => ordinary,
+            (Some(true), Some(true)) => raised,
             (Some(true), None) => ordinary.with_alternate_layers(TRANSIENT, TRANSIENT),
             (None, _) => ordinary.with_alternate_layers(FLOATING, TRANSIENT),
-        };
-        Some(if visible {
-            stack
-        } else {
-            stack.possibly_hidden()
         })
     }
 }

@@ -411,13 +411,15 @@ mod tests {
             select(shown, 401, 200, false),
             PixelRect::new(140, 140, 648, 260)
         );
-        // A parentless float and a dialog under a known non-smart policy are hidden.
-        let unrelated = scene(true, Value::Null, Some(true));
-        assert!(unrelated.iter().all(|f| f.x != 140.));
-        assert_eq!(select(unrelated, 600, 200, false), right);
-        let hidden = scene(true, json!(11), Some(false));
-        assert_eq!(hidden.len(), 2);
-        assert_eq!(select(hidden, 200, 200, false), left);
+        // Both fullscreen windows cover ordinary floats, including dialogs
+        // with a known non-smart popup policy.
+        for covered in [
+            scene(true, Value::Null, Some(true)),
+            scene(true, json!(11), Some(false)),
+        ] {
+            assert_eq!(select(covered.clone(), 600, 200, false), right);
+            assert_eq!(select(covered, 200, 200, false), left);
+        }
         for (x11, policy) in [(true, None), (false, Some(true))] {
             let ambiguous = || scene(x11, json!(11), policy);
             for x in [394, 600] {
@@ -429,5 +431,43 @@ mod tests {
             assert_eq!(select(ambiguous(), 600, 70, false), right);
             assert_eq!(select(ambiguous(), 200, 70, false), left);
         }
+    }
+
+    #[test]
+    fn ordinary_float_snaps_where_it_extends_past_its_fullscreen_output() {
+        use snag_core::geometry::PixelRect;
+        let tile = json!({"type":"con","visible":true,
+            "rect":{"x":400,"y":0,"width":400,"height":400},"deco_rect":{"height":0}});
+        let mut fullscreen = tile.clone();
+        fullscreen["rect"]["x"] = json!(0);
+        fullscreen["fullscreen_mode"] = json!(1);
+        fullscreen["window"] = json!(11);
+        let float = json!({"type":"floating_con","visible":false,"window":12,
+            "window_properties":{"transient_for":null},
+            "rect":{"x":200,"y":140,"width":320,"height":120},"deco_rect":{"height":0}});
+        let mut inactive_float = float.clone();
+        inactive_float["window"] = json!(13);
+        inactive_float["rect"]["x"] = json!(550);
+        inactive_float["rect"]["width"] = json!(100);
+        let tree = json!({"type":"root","nodes":[
+            {"type":"output","current_workspace":"left","nodes":[
+                {"type":"workspace","name":"left","nodes":[fullscreen],"floating_nodes":[float]}]},
+            {"type":"output","current_workspace":"right","nodes":[
+                {"type":"workspace","name":"right","nodes":[tile]},
+                {"type":"workspace","name":"inactive","floating_nodes":[inactive_float]}]}
+        ]});
+        let frames = read_tree(&packet(tree)[..]).unwrap();
+        assert_eq!(
+            select(frames.clone(), 460, 200, false),
+            PixelRect::new(200, 140, 520, 260)
+        );
+        assert_eq!(
+            select(frames.clone(), 208, 200, false),
+            PixelRect::new(0, 0, 400, 400)
+        );
+        assert_eq!(
+            select(frames, 600, 200, false),
+            PixelRect::new(400, 0, 800, 400)
+        );
     }
 }
