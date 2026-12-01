@@ -1,6 +1,6 @@
 //! Maps a session's monitor layout onto the frozen capture, one slice per monitor.
 
-use crate::geometry::PixelRect;
+use crate::geometry::{PixelPoint, PixelRect, Point};
 
 /// A Wayland output in compositor logical coordinates.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,12 +57,62 @@ fn bounding_box(rects: &[Span]) -> Option<Span> {
     ))
 }
 
+/// Maps desktop coordinates to the frozen image, rounding shared edges identically.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureTransform {
+    origin: (f64, f64),
+    scale: (f64, f64),
+    capture: (u32, u32),
+}
+
+impl CaptureTransform {
+    /// X11 root window coordinates already address capture pixels.
+    pub fn root_pixels(capture: (u32, u32)) -> Self {
+        Self {
+            origin: (0.0, 0.0),
+            scale: (1.0, 1.0),
+            capture,
+        }
+    }
+
+    /// Map a desktop point without clipping it to the capture.
+    pub fn point(self, point: Point) -> Option<PixelPoint> {
+        (point.x.is_finite() && point.y.is_finite()).then(|| PixelPoint {
+            x: ((point.x - self.origin.0) * self.scale.0).round() as i64,
+            y: ((point.y - self.origin.1) * self.scale.1).round() as i64,
+        })
+    }
+
+    pub fn rect(self, x: f64, y: f64, width: f64, height: f64) -> Option<PixelRect> {
+        let start = self.point(Point { x, y })?;
+        let end = self.point(Point {
+            x: x + width,
+            y: y + height,
+        })?;
+        let edge = |v: i64, limit: u32| v.clamp(0, i64::from(limit)) as u32;
+        PixelRect::new(
+            edge(start.x, self.capture.0),
+            edge(start.y, self.capture.1),
+            edge(end.x, self.capture.0),
+            edge(end.y, self.capture.1),
+        )
+    }
+}
+
 /// The capture is the logical desktop drawn at one scale. Return each monitor's slice
 /// of it, or None when the layout does not explain the capture's size.
 pub fn map_wayland_layout(
     monitors: &[LogicalMonitor],
     capture: (u32, u32),
 ) -> Option<Vec<MappedMonitor>> {
+    wayland_capture_layout(monitors, capture).map(|(_, mapped)| mapped)
+}
+
+/// Recover the transform and monitor slices from the same validated edges.
+pub fn wayland_capture_layout(
+    monitors: &[LogicalMonitor],
+    capture: (u32, u32),
+) -> Option<(CaptureTransform, Vec<MappedMonitor>)> {
     let (cw, ch) = (f64::from(capture.0), f64::from(capture.1));
     if capture.0 == 0 || capture.1 == 0 {
         return None;
@@ -93,25 +143,22 @@ pub fn map_wayland_layout(
     {
         return None;
     }
-    let edge = |v: i64, min: i64, scale: f64, limit: u32| {
-        (((v - min) as f64 * scale).round() as i64).clamp(0, i64::from(limit)) as u32
+    let transform = CaptureTransform {
+        origin: (min_x as f64, min_y as f64),
+        scale: (sx, sy),
+        capture,
     };
-    monitors
+    let mapped = monitors
         .iter()
-        .zip(&rects)
-        .map(|(m, r)| {
+        .map(|m| {
             Some(MappedMonitor {
                 id: m.id,
                 name: m.name.clone(),
-                slice: PixelRect::new(
-                    edge(r.0, min_x, sx, capture.0),
-                    edge(r.1, min_y, sy, capture.1),
-                    edge(r.2, min_x, sx, capture.0),
-                    edge(r.3, min_y, sy, capture.1),
-                )?,
+                slice: transform.rect(m.x.into(), m.y.into(), m.width.into(), m.height.into())?,
             })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some((transform, mapped))
 }
 
 /// For each mapped monitor, the index of its window monitor: by name when every
@@ -155,6 +202,18 @@ pub fn map_x11_layout(
     monitors: &[PixelMonitor],
     capture: (u32, u32),
 ) -> Option<Vec<(usize, PixelRect)>> {
+    let layout = x11_capture_layout(monitors, capture)?;
+    layout.can_place_overlays.then_some(layout.slices)
+}
+
+pub struct X11Layout {
+    pub slices: Vec<(usize, PixelRect)>,
+    pub can_place_overlays: bool,
+}
+
+/// Report known display coverage even when an oversized root or overlapping
+/// monitors require the overlay to show a fitted overview.
+pub fn x11_capture_layout(monitors: &[PixelMonitor], capture: (u32, u32)) -> Option<X11Layout> {
     let (cw, ch) = (i64::from(capture.0), i64::from(capture.1));
     let mut rects: Vec<Span> = Vec::with_capacity(monitors.len());
     let mut mapped = Vec::with_capacity(monitors.len());
@@ -171,10 +230,10 @@ pub fn map_x11_layout(
         rects.push(rect);
         mapped.push((i, slice));
     }
-    if bounding_box(&rects)? != (0, 0, cw, ch) || partially_overlap(&rects) {
-        return None;
-    }
-    Some(mapped)
+    Some(X11Layout {
+        can_place_overlays: bounding_box(&rects)? == (0, 0, cw, ch) && !partially_overlap(&rects),
+        slices: mapped,
+    })
 }
 
 /// Whether a window shows its slice without distortion: equal aspect, within a
@@ -213,6 +272,25 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn spanning_window_uses_the_same_rounded_edges_as_the_monitors() {
+        let outputs = [
+            logical(1, -1536, -64, 1536, 864, 2.0),
+            logical(2, 0, -64, 1707, 960, 1.0),
+        ];
+        let (map, slices) = wayland_capture_layout(&outputs, (4865, 1440)).unwrap();
+        let window = map.rect(-100.5, -64.0, 100.5, 864.0).unwrap();
+        assert_eq!(window.left(), 2153);
+        assert_eq!(window.right(), slices[1].slice.left());
+        assert_eq!(window.bottom(), slices[0].slice.bottom());
+        assert_eq!(
+            map.rect(-1600.0, -80.0, 2000.0, 1100.0),
+            PixelRect::new(0, 0, 2904, 1440),
+        );
+        assert!(map.rect(1800.0, 100.0, 10.0, 10.0).is_none());
+        assert!(map.rect(0.0, f64::NAN, 1.0, 1.0).is_none());
     }
 
     #[test]

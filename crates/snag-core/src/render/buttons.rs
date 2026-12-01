@@ -1,5 +1,6 @@
 use crate::{
     annotation::Tool,
+    geometry::PixelRect,
     overlay::Overlay,
     toolbar::{Action, Button, Toolbar},
 };
@@ -7,7 +8,86 @@ use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform,
 };
 
-pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
+pub(super) fn draw(
+    frame: &mut PixmapMut<'_>,
+    overlay: &Overlay,
+    monitor: usize,
+    snap: Option<([i64; 4], PixelRect)>,
+) {
+    let bar = overlay.toolbar_at(monitor);
+    let Some((edges @ [l, t, r, b], window)) = snap else {
+        return draw_icons(frame, bar, None, overlay);
+    };
+    let view = overlay.view_at(monitor);
+    let (width, height) = (i64::from(frame.width()), i64::from(frame.height()));
+    let Some(area) = PixelRect::new(
+        l.clamp(0, width) as u32,
+        t.clamp(0, height) as u32,
+        r.clamp(0, width) as u32,
+        b.clamp(0, height) as u32,
+    ) else {
+        return draw_icons(frame, bar, None, overlay);
+    };
+    let visible = || {
+        overlay
+            .displayed_pixels(view)
+            .filter_map(|out| area.intersection(out)?.intersection(window))
+    };
+    // Entering this monitor moves the resting toolbar here before the next
+    // repaint. Its hit rectangles must already be clear of snap-button paint.
+    let mut toolbar_hits = bar
+        .or_else(|| overlay.rest_bar(monitor))
+        .into_iter()
+        .flat_map(Toolbar::buttons)
+        .filter_map(|(_, hit)| hit.intersection(area))
+        .peekable();
+    if toolbar_hits.peek().is_none() && visible().any(|part| part == area) {
+        return draw_icons(frame, bar, Some(edges), overlay);
+    }
+
+    // Keep the icon centered when part falls in a gap or outside the frame.
+    // Copy only the displayed spans of the button-sized tile.
+    let x = area.left();
+    let y = area.top();
+    let rect =
+        tiny_skia::IntRect::from_xywh(x as i32, y as i32, area.width(), area.height()).unwrap();
+    let mut tile = frame.as_ref().clone_rect(rect).unwrap();
+    let [x0, y0] = [i64::from(x), i64::from(y)];
+    draw_icons(
+        &mut tile.as_mut(),
+        None,
+        Some([l - x0, t - y0, r - x0, b - y0]),
+        overlay,
+    );
+    let stride = frame.width() as usize;
+    let rows = |part: PixelRect| {
+        let count = part.width() as usize;
+        (part.top()..part.bottom()).map(move |row| {
+            let local = (row - y) as usize * area.width() as usize + (part.left() - x) as usize;
+            let screen = row as usize * stride + part.left() as usize;
+            (local..local + count, screen..screen + count)
+        })
+    };
+    // The toolbar owns its rectangular hit areas, including the transparent
+    // corners of each rounded button. Keep their original background.
+    for (local, screen) in toolbar_hits.flat_map(rows) {
+        tile.pixels_mut()[local].copy_from_slice(&frame.as_ref().pixels()[screen]);
+    }
+    for (local, screen) in visible().flat_map(rows) {
+        frame.pixels_mut()[screen].copy_from_slice(&tile.pixels()[local]);
+    }
+    draw_icons(frame, bar, None, overlay);
+}
+
+fn draw_icons(
+    frame: &mut PixmapMut<'_>,
+    bar: Option<Toolbar>,
+    snap: Option<[i64; 4]>,
+    overlay: &Overlay,
+) {
+    if bar.is_none() && snap.is_none() {
+        return;
+    }
     // All icons use the same 32-unit square, scaled with their hit boxes.
     let mut background = PathBuilder::new();
     background.move_to(5.0, 0.0);
@@ -31,21 +111,36 @@ pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    for (action, rect) in bar.buttons() {
-        let scale = rect.width() as f32 / 32.0;
+    let toolbar = bar
+        .into_iter()
+        .flat_map(Toolbar::buttons)
+        .map(|(button, rect)| {
+            (
+                Some(button),
+                [
+                    i64::from(rect.left()),
+                    rect.top().into(),
+                    rect.right().into(),
+                    rect.bottom().into(),
+                ],
+            )
+        });
+    for (action, [left, top, right, bottom]) in
+        snap.into_iter().map(|edges| (None, edges)).chain(toolbar)
+    {
         let transform = Transform::from_row(
-            scale,
+            (right - left) as f32 / 32.0,
             0.0,
             0.0,
-            scale,
-            rect.left() as f32,
-            rect.top() as f32,
+            (bottom - top) as f32 / 32.0,
+            left as f32,
+            top as f32,
         );
         let mut active = Paint::default();
         active.set_color_rgba8(28, 104, 172, 255);
         frame.fill_path(
             &background,
-            if overlay.active(action) {
+            if action.is_some_and(|button| overlay.active(button)) {
                 &active
             } else {
                 &dark
@@ -60,6 +155,12 @@ pub(super) fn draw(frame: &mut PixmapMut<'_>, bar: Toolbar, overlay: &Overlay) {
             for &(x, y) in &coords[1..] {
                 p.line_to(x, y);
             }
+        };
+        let Some(action) = action else {
+            icon.push_rect(Rect::from_xywh(6., 8., 20., 16.).unwrap());
+            polyline(&mut icon, &[(6., 13.), (26., 13.)]);
+            frame.stroke_path(&icon.finish().unwrap(), &white, &stroke, transform, None);
+            continue;
         };
         match action {
             Button::Tool(Tool::Arrow) => {

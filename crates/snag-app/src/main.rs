@@ -11,6 +11,7 @@ mod save_dialog;
 mod session;
 #[cfg(test)]
 mod tests;
+mod windows;
 
 use cli::Command;
 use run::RunError;
@@ -28,14 +29,15 @@ fn execute(command: Command) -> Result<(), Box<dyn Error>> {
         return clipboard::serve::run();
     }
     let config = Config::load(&config_path()?)?;
+    let session = session::Session::current();
     run::run(
         command,
         &config,
-        &mut capture::Capture::from(session::Session::current()),
+        &mut capture::Capture::from(session),
         &mut clipboard::launch::HelperClipboard {
             program: env::current_exe()?,
         },
-        overlay::FullscreenOverlay,
+        overlay::FullscreenOverlay(session),
         save_dialog::Portal,
         clock::Clock::system(thread::sleep),
     )?;

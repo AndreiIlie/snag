@@ -1,0 +1,7 @@
+{
+    "uuid": "snag-window-bounds@andreiilie.github.io",
+    "name": "Snag Window Bounds",
+    "description": "Let apps on your session bus read window positions and sizes in stacking order for window selection.",
+    "shell-version": ["50"],
+    "url": "https://github.com/AndreiIlie/snag"
+}

@@ -1,6 +1,10 @@
 mod monitors;
 
-use crate::run::{Choice, OverlayWindow};
+use crate::{
+    run::{Choice, OverlayWindow},
+    session::Session,
+    windows,
+};
 use monitors::{DesktopView, MonitorRegion, drag_destination, monitor_layout};
 use snag_core::{
     annotation::Tool,
@@ -14,7 +18,7 @@ use snag_core::{
     view::View,
 };
 use softbuffer::{Context, Surface};
-use std::{error::Error, num::NonZeroU32, rc::Rc};
+use std::{error::Error, num::NonZeroU32, rc::Rc, time::Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -26,7 +30,7 @@ use winit::{
     window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId},
 };
 
-pub struct FullscreenOverlay;
+pub struct FullscreenOverlay(pub Session);
 
 impl OverlayWindow for FullscreenOverlay {
     fn choose(
@@ -37,6 +41,7 @@ impl OverlayWindow for FullscreenOverlay {
         let capture = (shot.image.width(), shot.image.height());
         let mut app = App {
             capture,
+            session: self.0,
             model: Overlay::new(View::fit(capture, capture).unwrap(), ScaleFactor::ONE)
                 .with_accept_on_select(accept_on_select),
             backdrop: Backdrop::new(&shot.image),
@@ -77,6 +82,7 @@ impl Slot {
 
 struct App<'a> {
     capture: (u32, u32),
+    session: Session,
     model: Overlay,
     backdrop: Backdrop<'a>,
     context: Option<Context<OwnedDisplayHandle>>,
@@ -88,11 +94,21 @@ struct App<'a> {
 impl App<'_> {
     fn open(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
         self.context = Some(Context::new(events.owned_display_handle())?);
-        let (layout, overview_can_capture_monitor) = monitor_layout(events, self.capture);
-        if layout.len() > 1 && self.open_monitors(events, &layout).is_ok() {
-            return Ok(());
+        let deadline = Instant::now() + windows::LOOKUP_TIMEOUT;
+        let layout = monitor_layout(events, self.capture, deadline);
+        let same_session = matches!(self.session, Session::Wayland { .. }) == events.is_wayland();
+        let snapshot = layout
+            .transform
+            .filter(|_| same_session)
+            .map(|transform| {
+                windows::snapshot(self.session, transform, layout.logical_outputs, deadline)
+            })
+            .unwrap_or_default();
+        if layout.monitors.len() <= 1 || self.open_monitors(events, &layout.monitors).is_err() {
+            self.open_overview(events, layout.overview_can_capture_monitor)?;
         }
-        self.open_overview(events, overview_can_capture_monitor)
+        snapshot.install(&mut self.model, layout.slices);
+        Ok(())
     }
 
     fn slot(
@@ -277,6 +293,12 @@ impl ApplicationHandler for App<'_> {
             return;
         }
         let mut action = None;
+        let resting = match event {
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::Focused(true) => self.model.resting_state(),
+            _ => None,
+        };
         let redraw = match event {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw(index) {
@@ -300,10 +322,7 @@ impl ApplicationHandler for App<'_> {
                     y: position.y,
                 },
             ),
-            WindowEvent::CursorLeft { .. } => {
-                self.model.pointer_left_at(index);
-                false
-            }
+            WindowEvent::CursorLeft { .. } => self.model.pointer_left_at(index),
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state,
@@ -356,7 +375,7 @@ impl ApplicationHandler for App<'_> {
             self.finish(events, Ok(action));
             return;
         }
-        // The windows share one selection, so a change repaints them all.
+        // Crop and annotation changes still repaint every view of the shared document.
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let cursor = self.model.cursor_at(index);
             if slot.cursor != Some(cursor) {
@@ -372,7 +391,7 @@ impl ApplicationHandler for App<'_> {
                 slot.window.set_cursor(icon);
                 slot.cursor = Some(cursor);
             }
-            if redraw {
+            if redraw && resting.is_none_or(|before| self.model.resting_changed_on(before, index)) {
                 slot.window.request_redraw();
             }
         }

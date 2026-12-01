@@ -20,7 +20,7 @@ sudo apt install build-essential dpkg-dev
 deb=$(packaging/build-deb.sh) && sudo apt install "$deb"
 ```
 
-The script prints the exact package path under `target/deb/` (or `$CARGO_TARGET_DIR/deb/`). The package installs the binary, Snag launcher, icon and copyright notices.
+The script prints the exact package path under `target/deb/` (or `$CARGO_TARGET_DIR/deb/`). The package installs the binary, Snag launcher, icon, copyright notices and optional Snag Window Bounds extension for GNOME Shell 50.
 
 Two builds from the same commit produce byte-identical packages with the same architecture, toolchain, system libraries, packaging tools and `SOURCE_DATE_EPOCH`, even when the checkout and target directories differ. By default the script uses the commit timestamp. Build on the oldest release you intend to support because the package records its required glibc version. For example, a package requiring glibc 2.43 from Ubuntu 26.04 cannot run on Ubuntu 24.04 with glibc 2.39.
 
@@ -51,6 +51,16 @@ Wayland capture uses the Screenshot portal. Install `xdg-desktop-portal` and the
 
 X11 captures directly. The interactive save dialog uses the FileChooser portal on both X11 and Wayland.
 
+Window selection works directly on X11, Sway, Hyprland and Niri. On Niri, a window needs a reported viewport position. Niri 26.04 reports these for floating windows. Drag to select in Niri Overview or on an output where a fullscreen window makes visibility uncertain. On other desktops, or whenever Snag cannot identify the window under the pointer, drag to select.
+
+On GNOME Wayland, enable **Snag Window Bounds** for your account in **Extensions** after installing the Debian package. If it is missing, sign out and back in. To enable it from a terminal in your session, run this command.
+
+```sh
+gnome-extensions enable snag-window-bounds@andreiilie.github.io
+```
+
+While the extension is enabled, apps permitted to contact GNOME Shell on your session bus can request window positions and sizes in stacking order. The reply contains geometry only. Disable the extension in **Extensions** to withdraw access.
+
 ## Usage
 
 | Command | Result |
@@ -61,7 +71,9 @@ X11 captures directly. The interactive save dialog uses the FileChooser portal o
 | `snag full --copy` | Copy the full screen without opening the overlay. |
 | `snag full --output shot.png` | Write the full screen to a PNG. Add `--copy` to copy it too. |
 
-Drag to select the area to keep. Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. The toolbar has a button to copy all screens and adds a monitor button when Snag displays separate monitor windows. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
+Hover over a window to see its blue outline. Click the window button to select its whole frame from the screenshot, including anything covering it. You can also drag a custom rectangle. With `--accept-on-select`, releasing the button or finishing the drag immediately copies or saves the crop.
+
+Use **Enter** or **Ctrl+C** to copy, **Ctrl+S** to save and **Esc** to cancel. **Ctrl+M** copies the whole monitor under the pointer when Snag can identify its part of the screenshot. **Ctrl+A** copies all screens. Both shortcuts close the overlay after copying. The toolbar has a button to copy all screens and adds a monitor button when Snag displays separate monitor windows. While editing a text annotation, Enter finishes editing first. Save opens a file chooser unless you supplied `--output`. Full-screen capture requires `--output` or `--copy`.
 
 When Snag runs without a terminal, such as from a launcher or shortcut, a failed capture also shows a desktop notification.
 

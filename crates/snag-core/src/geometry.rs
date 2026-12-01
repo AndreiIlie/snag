@@ -108,6 +108,11 @@ impl PixelRect {
         })
     }
 
+    pub(crate) fn contains(self, point: Point) -> bool {
+        (f64::from(self.left)..f64::from(self.right)).contains(&point.x)
+            && (f64::from(self.top)..f64::from(self.bottom)).contains(&point.y)
+    }
+
     pub(crate) fn intersection(self, other: Self) -> Option<Self> {
         Self::new(
             self.left.max(other.left),

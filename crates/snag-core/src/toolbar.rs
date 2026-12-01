@@ -130,11 +130,8 @@ impl Toolbar {
     }
 
     pub fn hit(self, point: Point) -> Option<Button> {
-        self.buttons().find_map(|(action, rect)| {
-            ((f64::from(rect.left())..f64::from(rect.right())).contains(&point.x)
-                && (f64::from(rect.top())..f64::from(rect.bottom())).contains(&point.y))
-            .then_some(action)
-        })
+        self.buttons()
+            .find_map(|(action, rect)| rect.contains(point).then_some(action))
     }
 }
 

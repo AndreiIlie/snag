@@ -1,4 +1,8 @@
 mod text;
+mod windows;
+
+use windows::WindowHover;
+pub use windows::{GapPane, RestingState, WindowFrame, WindowStack};
 
 use crate::{
     annotation::{Annotation, Document, Edit, Style, Tool},
@@ -41,6 +45,12 @@ struct Pointer {
     position: Point,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Toolbar(Button),
+    Snap(WindowHover),
+}
+
 /// One selection and one annotation document shared by a window per monitor.
 pub struct Overlay {
     monitors: Vec<MonitorView>,
@@ -51,7 +61,11 @@ pub struct Overlay {
     selection: Option<Selection>,
     pointer: Option<Pointer>,
     drag: Option<(usize, PixelPoint, Drag)>,
-    pressed_button: Option<(usize, Button)>,
+    pressed_button: Option<(usize, Control)>,
+    windows: Vec<(WindowFrame, PixelPoint)>,
+    gap_panes: Vec<GapPane>,
+    window_outputs: Vec<PixelRect>,
+    pub(crate) hover: Option<WindowHover>,
     tool: Option<Tool>,
     style: Style,
     document: Document,
@@ -94,6 +108,10 @@ impl Overlay {
             pointer: None,
             drag: None,
             pressed_button: None,
+            windows: Vec::new(),
+            gap_panes: Vec::new(),
+            window_outputs: Vec::new(),
+            hover: None,
             tool: None,
             style: Style::default(),
             document: Document::default(),
@@ -108,6 +126,7 @@ impl Overlay {
     /// Hide the toolbar and emit the given action when a nonempty crop is released.
     pub fn with_accept_on_select(mut self, action: Option<Action>) -> Self {
         self.accept_on_select = action;
+        self.refresh_hover();
         self
     }
 
@@ -187,8 +206,7 @@ impl Overlay {
         let MonitorView { view, scale } = self.monitors[monitor];
         let multi_monitor = self.monitors.len() > 1;
         let Some(region) = self.crop() else {
-            return (monitor == self.active)
-                .then(|| Toolbar::place_resting(view.window, scale, multi_monitor))?;
+            return (monitor == self.active).then(|| self.rest_bar(monitor))?;
         };
         let shows = |m: &MonitorView, rect: PixelRect| m.view.source.intersection(rect).is_some();
         let corner = PixelRect::new(
@@ -242,9 +260,10 @@ impl Overlay {
     }
     fn on_capture(&self) -> bool {
         self.pointer.is_some_and(|pointer| {
-            let b = self.monitors[pointer.monitor].view.bounds;
-            (f64::from(b.left())..f64::from(b.right())).contains(&pointer.position.x)
-                && (f64::from(b.top())..f64::from(b.bottom())).contains(&pointer.position.y)
+            self.monitors[pointer.monitor]
+                .view
+                .bounds
+                .contains(pointer.position)
         })
     }
     fn hit(&self, point: PixelPoint) -> Hit {
@@ -253,10 +272,19 @@ impl Overlay {
             .map_or(Hit::Outside, |s| s.hit_test(point, scale))
     }
 
-    fn button_at_pointer(&self) -> Option<(usize, Button)> {
+    fn button_at_pointer(&self) -> Option<(usize, Control)> {
         let pointer = self.pointer?;
-        let button = self.toolbar_at(pointer.monitor)?.hit(pointer.position)?;
-        Some((pointer.monitor, button))
+        let owner = pointer.monitor;
+        if let Some(button) = self
+            .toolbar_at(owner)
+            .and_then(|bar| bar.hit(pointer.position))
+        {
+            return Some((owner, Control::Toolbar(button)));
+        }
+        let hover = self.hover?;
+        hover
+            .hit(owner, self.view_at(owner), pointer.position)
+            .then_some((pointer.window, Control::Snap(hover)))
     }
     fn pointer_on_capture(&self) -> Option<PixelPoint> {
         let pointer = self.pointer?;
@@ -301,8 +329,9 @@ impl Overlay {
         self.pointer_moved_on(monitor, monitor, pointer)
     }
 
+    /// A drag or snap press can receive grabbed motion from another monitor.
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || matches!(self.pressed_button, Some((_, Control::Snap(_))))
     }
 
     /// A grab can deliver movement to one window in coordinates remapped to another.
@@ -321,11 +350,19 @@ impl Overlay {
         let Some((_, start, drag)) = self.drag else {
             // Only a drag follows the pointer past its window: a position reported for
             // a window the pointer is not over must not take the hover from another.
-            if !inside || self.pointer.replace(pointer) == Some(pointer) {
+            if !inside {
+                return self.pointer_left_at(window);
+            }
+            let previous = self.pointer.replace(pointer);
+            if previous == Some(pointer) {
                 return false;
             }
             // The resting bar and the toolbar's owner follow the active monitor.
-            return std::mem::replace(&mut self.active, monitor) != monitor;
+            let moved_monitor = std::mem::replace(&mut self.active, monitor) != monitor;
+            let from = previous
+                .filter(|p| p.monitor == monitor)
+                .map(|p| p.position);
+            return self.refresh_hover_after_move(from) || moved_monitor;
         };
         if inside {
             if self.pointer.replace(pointer) == Some(pointer) {
@@ -380,7 +417,7 @@ impl Overlay {
         let finished = self.is_typing()
             && !matches!(
                 self.pressed_button,
-                Some((_, Button::Width(_) | Button::Colour(_)))
+                Some((_, Control::Toolbar(Button::Width(_) | Button::Colour(_))))
             );
         if finished {
             self.commit_draft();
@@ -421,6 +458,7 @@ impl Overlay {
             self.selected = None;
         }
         self.drag = Some((pointer.window, point, drag));
+        self.hover = None;
         // Starting a drag hides the resting bar.
         true
     }
@@ -437,7 +475,10 @@ impl Overlay {
         match self.drag.take().map(|(_, _, d)| d) {
             Some(Drag::New(previous)) if self.accept_on_select.is_some() => {
                 let has_crop = self.selection.is_some() && self.selection != previous;
-                return (false, self.accept_on_select.filter(|_| has_crop));
+                return (
+                    self.refresh_hover(),
+                    self.accept_on_select.filter(|_| has_crop),
+                );
             }
             Some(Drag::Draw) => self.commit_draft(),
             Some(Drag::Annotation { index, origin }) => {
@@ -460,9 +501,18 @@ impl Overlay {
             .take()
             .filter(|b| Some(*b) == self.button_at_pointer())
         {
-            return self.activate(button);
+            return match button {
+                Control::Toolbar(button) => self.activate(button),
+                Control::Snap(hover) => {
+                    let (width, height) = self.capture();
+                    self.selection = Selection::from_rect(hover.rect, width, height);
+                    self.hover = None;
+                    (true, self.accept_on_select)
+                }
+            };
         }
         // The resting bar returns when a drag ends without a region.
+        self.refresh_hover();
         (redraw || self.selection.is_none(), None)
     }
     fn activate(&mut self, button: Button) -> (bool, Option<Action>) {
@@ -475,6 +525,7 @@ impl Overlay {
                 } else {
                     PixelRect::new(0, 0, width, height)
                 };
+                self.hover = None;
                 self.selection = rect.and_then(|r| Selection::from_rect(r, width, height));
                 return (false, Some(Action::Copy));
             }
@@ -566,11 +617,11 @@ impl Overlay {
         }
     }
 
-    pub fn pointer_left(&mut self) {
-        self.pointer_left_at(0);
+    pub fn pointer_left(&mut self) -> bool {
+        self.pointer_left_at(0)
     }
-    pub fn pointer_left_at(&mut self, monitor: usize) {
-        self.pointer.take_if(|p| p.window == monitor);
+    pub fn pointer_left_at(&mut self, monitor: usize) -> bool {
+        self.pointer.take_if(|p| p.window == monitor).is_some() && self.hover.take().is_some()
     }
 
     pub fn reset_pointer(&mut self) -> bool {
@@ -581,7 +632,8 @@ impl Overlay {
     pub fn reset_pointer_for(&mut self, monitor: usize) -> bool {
         self.pointer
             .take_if(|p| p.window == monitor || p.monitor == monitor);
-        self.cancel_gesture_for(monitor)
+        let cancelled = self.cancel_gesture_for(monitor);
+        self.refresh_hover() || cancelled
     }
     /// Keyboard focus can change while a mouse grab still owns the drag.
     pub fn lose_focus(&mut self, monitor: usize) {
@@ -602,6 +654,7 @@ impl Overlay {
             Drag::New(previous) if self.accept_on_select.is_some() => self.selection = previous,
             _ => {}
         }
+        self.refresh_hover();
         true
     }
 }
