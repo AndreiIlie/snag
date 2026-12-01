@@ -11,6 +11,8 @@ use std::cmp::Ordering;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowStack {
     layer: usize,
+    alternate_min: usize,
+    alternate_max: usize,
     workspace: Option<usize>,
     order: usize,
     possibly_hidden: bool,
@@ -20,6 +22,8 @@ impl From<usize> for WindowStack {
     fn from(layer: usize) -> Self {
         Self {
             layer,
+            alternate_min: layer,
+            alternate_max: layer,
             workspace: None,
             order: 0,
             possibly_hidden: false,
@@ -30,11 +34,25 @@ impl From<usize> for WindowStack {
 impl WindowStack {
     pub fn in_workspace(layer: usize, workspace: usize, order: usize) -> Self {
         Self {
-            layer,
             workspace: Some(workspace),
             order,
-            possibly_hidden: false,
+            ..layer.into()
         }
+    }
+
+    /// Possible layers under an alternate compositor policy shared by all frames.
+    /// Set both ends to the same layer when that policy gives a definite order.
+    pub fn with_alternate_layers(mut self, min: usize, max: usize) -> Self {
+        assert!(self.layer <= min && min <= max);
+        self.alternate_min = min;
+        self.alternate_max = max;
+        self
+    }
+
+    fn below(self, other: Self) -> bool {
+        let earlier = self.workspace == other.workspace && self.order < other.order;
+        let below = |a, b| a < b || (a == b && earlier);
+        below(self.layer, other.layer) && below(self.alternate_max, other.alternate_min)
     }
 
     /// The frame may occlude lower windows at this rank, but cannot be snapped to.
@@ -44,21 +62,20 @@ impl WindowStack {
     }
 
     fn may_cover(self, other: Self) -> bool {
-        self.partial_cmp(&other) != Some(Ordering::Less)
+        !self.below(other)
     }
 }
 
 impl PartialOrd for WindowStack {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.layer.cmp(&other.layer) {
-            Ordering::Equal if self.workspace != other.workspace => None,
-            Ordering::Equal
-                if self.order == other.order && self.possibly_hidden != other.possibly_hidden =>
-            {
-                None
-            }
-            Ordering::Equal => Some(self.order.cmp(&other.order)),
-            ordering => Some(ordering),
+        if self == other {
+            Some(Ordering::Equal)
+        } else if self.below(*other) {
+            Some(Ordering::Less)
+        } else if other.below(*self) {
+            Some(Ordering::Greater)
+        } else {
+            None
         }
     }
 }
@@ -229,8 +246,9 @@ impl Overlay {
             window.rect = rect;
             true
         });
-        windows
-            .sort_by_key(|(window, _)| std::cmp::Reverse((window.stack.layer, window.stack.order)));
+        windows.sort_by_key(|(window, _)| {
+            std::cmp::Reverse((window.stack.alternate_max, window.stack.order))
+        });
         self.windows = windows;
         self.window_outputs = if outputs.is_empty() {
             self.monitors.iter().map(|m| m.view.source).collect()
@@ -263,11 +281,11 @@ impl Overlay {
         if stack.possibly_hidden {
             return None;
         }
-        // The first hit is foremost in its own workspace. Any hit in another
-        // workspace on this layer, or tied in the same workspace, is ambiguous.
+        // The first hit has the highest possible rank. Snap only if every
+        // other hit is below it under all reported layer orders.
         let ambiguous = self.windows[index + 1..]
             .iter()
-            .take_while(|(window, _)| window.stack.layer == stack.layer)
+            .take_while(|(window, _)| window.stack.alternate_max >= stack.layer)
             .any(|(window, _)| window.stack.may_cover(stack) && hits(window));
         (!ambiguous).then_some(index)
     }
@@ -325,7 +343,7 @@ impl Overlay {
         self.windows
             .iter()
             .enumerate()
-            .take_while(move |(_, (other, _))| other.stack.layer >= stack.layer)
+            .take_while(move |(_, (other, _))| other.stack.alternate_max >= stack.layer)
             .filter(move |(i, (other, _))| *i != index && other.stack.may_cover(stack))
             .map(|(_, (other, _))| other.rect)
     }
