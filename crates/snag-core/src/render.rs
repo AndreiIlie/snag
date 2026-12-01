@@ -273,7 +273,13 @@ mod tests {
         .unwrap()
         .with_accept_on_select(Some(Action::Copy));
         let rect = PixelRect::new(20, 20, 180, 100).unwrap();
-        overlay.set_windows(vec![WindowFrame { rect, stack: 0 }], vec![]);
+        overlay.set_windows(
+            vec![WindowFrame {
+                rect,
+                stack: 0.into(),
+            }],
+            vec![],
+        );
         overlay.pointer_moved_at(0, Point { x: 22., y: 35. });
         let image = RgbaImage::new(300, 160, [200, 200, 200, 255].repeat(300 * 160)).unwrap();
         let mut backdrop = Backdrop::new(&image);

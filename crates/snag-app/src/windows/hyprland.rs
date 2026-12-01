@@ -1,7 +1,6 @@
 use super::{
-    NativeFrame,
+    NativeFrame, WindowStack,
     socket::{MAX_REPLY, Reply},
-    tie_workspace_overlaps,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
@@ -116,7 +115,6 @@ fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> 
 
     let stride = shown.len() + 1;
     let mut result = Vec::with_capacity(shown.len());
-    let mut special_frames = vec![Vec::new(); monitors.len()];
     for (index, (output, client, special)) in shown.into_iter().enumerate() {
         let base = if special { 4 } else { 0 };
         let pass = if client.pinned && client.floating {
@@ -138,22 +136,20 @@ fn frames(monitors: &[Monitor], clients: &[Client]) -> Option<Vec<NativeFrame>> 
         if width <= 0 || height <= 0 {
             return None;
         }
-        let frame = NativeFrame {
+        // Each special workspace gets its own pass. Their relative order is unreported.
+        let stack = if special && !client.pinned {
+            WindowStack::in_workspace(4 * stride, output, stack)
+        } else {
+            stack.into()
+        };
+        result.push(NativeFrame {
             x: client.at[0].into(),
             y: client.at[1].into(),
             width: width.into(),
             height: height.into(),
             stack,
-        };
-        if special && !client.pinned {
-            special_frames[output].push(frame);
-        } else {
-            result.push(frame);
-        }
+        });
     }
-    // Each special workspace gets its own render pass, in workspace-list order.
-    tie_workspace_overlaps(&mut special_frames, 4 * stride);
-    result.extend(special_frames.into_iter().flatten());
     Some(result)
 }
 
@@ -176,15 +172,23 @@ mod tests {
 
     #[test]
     fn socket_replies_resolve_shown_workspaces_and_float_order() {
-        for (active, special, inactive) in [
-            (json!({"id":2}), json!({"id":-99}), json!({"id":3})),
+        for (active, special, inactive, other_special) in [
+            (
+                json!({"id":2}),
+                json!({"id":-99}),
+                json!({"id":3}),
+                json!({"id":-98}),
+            ),
             (
                 json!({"address":"name:main"}),
                 json!({"address":"special:chat"}),
                 json!({"address":"4"}),
+                json!({"address":"special:tools"}),
             ),
         ] {
-            let monitors = json!([{"id":1, "activeWorkspace":active, "specialWorkspace":special}]);
+            let monitors = json!([
+                {"id":1, "activeWorkspace":active, "specialWorkspace":special},
+                {"id":2, "activeWorkspace":inactive, "specialWorkspace":other_special}]);
             let clients = json!([
                 client(0, &inactive, json!({"floating":true,"pinned":true})),
                 client(1, &special, json!({"floating":true})),
@@ -197,6 +201,9 @@ mod tests {
                 client(8, &active, json!({"visible":false})),
                 client(9, &active, json!({"hidden":true})),
                 client(10, &active, json!({"mapped":false})),
+                client(12, &special, json!({"floating":true})),
+                client(750, &special, json!({"floating":true})),
+                client(800, &other_special, json!({"floating":true,"monitor":2})),
             ]);
             let dir = TempDir::new();
             let path = dir.0.join("hypr.sock");
@@ -212,14 +219,15 @@ mod tests {
             });
             let frames = read_from(&path, Instant::now() + Duration::from_secs(2)).unwrap();
             server.join().unwrap();
-            assert_eq!(frames.len(), 7);
+            assert_eq!(frames.len(), 10);
             assert_eq!(
                 (frames[0].y, frames[0].width, frames[0].height),
                 (-30., 200., 100.)
             );
             let rank = |x| frames.iter().find(|f| f.x == x as f64).unwrap().stack;
             assert_eq!(rank(4), rank(5));
-            for (below, above) in [(5, 2), (2, 3), (3, 6), (6, 1), (1, 0)] {
+            assert_eq!(rank(750).partial_cmp(&rank(800)), None);
+            for (below, above) in [(5, 2), (2, 3), (3, 6), (6, 1), (1, 12), (12, 0)] {
                 assert!(rank(below) < rank(above));
             }
         }

@@ -112,7 +112,7 @@ impl LogicalOutput {
             width: right - left,
             height: bottom - top,
             // Niri paints visible floats over tiles, but its IPC list is unordered.
-            stack: usize::from(window.is_floating),
+            stack: usize::from(window.is_floating).into(),
         })
     }
 

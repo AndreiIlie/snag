@@ -40,7 +40,7 @@ fn frames(reply: &Message) -> Option<Vec<NativeFrame>> {
                 y: y.into(),
                 width: width.into(),
                 height: height.into(),
-                stack,
+                stack: stack.into(),
             })
         })
         .collect()
@@ -68,9 +68,12 @@ mod tests {
                 result[0].height,
                 result[0].stack
             ),
-            (-100., 90., 500., 300., 0)
+            (-100., 90., 500., 300., 0.into())
         );
-        assert_eq!((result[1].x, result[1].y, result[1].stack), (20., -40., 1));
+        assert_eq!(
+            (result[1].x, result[1].y, result[1].stack),
+            (20., -40., 1.into())
+        );
         let invalid = reply.clone().build(&vec![(20, -40, 100, 0)]).unwrap();
         assert_eq!(frames(&invalid), None);
         let extra_field = reply.build(&vec![(20, -40, 100, 100, "title")]).unwrap();

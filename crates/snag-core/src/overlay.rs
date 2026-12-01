@@ -1,8 +1,8 @@
 mod text;
 mod windows;
 
-pub use windows::WindowFrame;
 use windows::WindowHover;
+pub use windows::{WindowFrame, WindowStack};
 
 use crate::{
     annotation::{Annotation, Document, Edit, Style, Tool},

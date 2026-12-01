@@ -4,13 +4,56 @@ use crate::{
     toolbar::Toolbar,
     view::View,
 };
+use std::cmp::Ordering;
 
-/// An application frame in capture pixels. Higher stacks are in front.
-/// Frames sharing a stack have unknown relative order where they overlap.
+/// Higher layers paint in front. Within a layer a compositor can report paint
+/// order independently for each workspace, leaving different workspaces unordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowStack {
+    layer: usize,
+    workspace: Option<usize>,
+    order: usize,
+}
+
+impl From<usize> for WindowStack {
+    fn from(layer: usize) -> Self {
+        Self {
+            layer,
+            workspace: None,
+            order: 0,
+        }
+    }
+}
+
+impl WindowStack {
+    pub fn in_workspace(layer: usize, workspace: usize, order: usize) -> Self {
+        Self {
+            layer,
+            workspace: Some(workspace),
+            order,
+        }
+    }
+
+    fn may_cover(self, other: Self) -> bool {
+        self.partial_cmp(&other) != Some(Ordering::Less)
+    }
+}
+
+impl PartialOrd for WindowStack {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match self.layer.cmp(&other.layer) {
+            Ordering::Equal if self.workspace != other.workspace => None,
+            Ordering::Equal => Some(self.order.cmp(&other.order)),
+            ordering => Some(ordering),
+        }
+    }
+}
+
+/// An application frame in capture pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowFrame {
     pub rect: PixelRect,
-    pub stack: usize,
+    pub stack: WindowStack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +165,7 @@ impl Overlay {
             window.rect = rect;
             true
         });
-        windows.sort_by_key(|window| std::cmp::Reverse(window.stack));
+        windows.sort_by_key(|window| std::cmp::Reverse((window.stack.layer, window.stack.order)));
         self.windows = windows;
         self.window_outputs = if outputs.is_empty() {
             self.monitors.iter().map(|m| m.view.source).collect()
@@ -145,10 +188,13 @@ impl Overlay {
                 .is_some_and(|r| r.contains(at))
         };
         let index = self.windows.iter().position(hits)?;
+        let stack = self.windows[index].stack;
+        // The first hit is foremost in its own workspace. Any hit in another
+        // workspace on this layer, or tied in the same workspace, is ambiguous.
         let ambiguous = self.windows[index + 1..]
             .iter()
-            .take_while(|window| window.stack == self.windows[index].stack)
-            .any(hits);
+            .take_while(|window| window.stack.layer == stack.layer)
+            .any(|window| window.stack.may_cover(stack) && hits(window));
         (!ambiguous).then_some(index)
     }
 
@@ -203,11 +249,12 @@ impl Overlay {
         })
     }
     fn occluders(&self, index: usize) -> impl Iterator<Item = PixelRect> {
+        let stack = self.windows[index].stack;
         self.windows
             .iter()
             .enumerate()
-            .take_while(move |(_, other)| other.stack >= self.windows[index].stack)
-            .filter(move |(i, _)| *i != index)
+            .take_while(move |(_, other)| other.stack.layer >= stack.layer)
+            .filter(move |(i, other)| *i != index && other.stack.may_cover(stack))
             .map(|(_, other)| other.rect)
     }
 
@@ -296,11 +343,11 @@ mod tests {
     fn covered_center_stays_reachable_and_exports_the_whole_clipped_frame() {
         let back = WindowFrame {
             rect: rect(10, 10, 260, 150),
-            stack: 2,
+            stack: 2.into(),
         };
         let front = WindowFrame {
             rect: rect(100, 30, 160, 130),
-            stack: 5,
+            stack: 5.into(),
         };
         let clipped = rect(10, 10, 240, 150);
         for action in [None, Some(Action::Save), Some(Action::Copy)] {
@@ -354,15 +401,15 @@ mod tests {
     fn tied_front_frames_allow_manual_drag_only_in_the_overlap() {
         let back = WindowFrame {
             rect: rect(0, 0, 180, 180),
-            stack: 1,
+            stack: 1.into(),
         };
         let other = WindowFrame {
             rect: rect(80, 40, 220, 210),
-            stack: 1,
+            stack: 1.into(),
         };
         let top = WindowFrame {
             rect: rect(100, 60, 130, 100),
-            stack: 3,
+            stack: 3.into(),
         };
         let mut overlay = canvas();
         overlay.set_windows(vec![top, other, back], vec![]);
@@ -385,11 +432,11 @@ mod tests {
     fn only_a_press_on_the_visible_button_snaps() {
         let back = WindowFrame {
             rect: rect(0, 0, 180, 180),
-            stack: 0,
+            stack: 0.into(),
         };
         let front = WindowFrame {
             rect: rect(100, 50, 160, 150),
-            stack: 1,
+            stack: 1.into(),
         };
         let mut overlay = canvas();
         overlay.set_windows(vec![back, front], vec![]);
@@ -421,7 +468,7 @@ mod tests {
         let (x, y) = (middle.x as u32, middle.y as u32);
         let frame = WindowFrame {
             rect: rect(x - 75, y - 36, x + 75, y + 36),
-            stack: 0,
+            stack: 0.into(),
         };
         overlay.set_windows(vec![frame], vec![]);
         overlay.pointer_moved(at(x - 68, y));
@@ -453,7 +500,7 @@ mod tests {
         let right = rect(160, 0, 300, 160);
         let frame = WindowFrame {
             rect: rect(20, 20, 240, 120),
-            stack: 0,
+            stack: 0.into(),
         };
         let mut overlay = Overlay::new_monitors(vec![
             (

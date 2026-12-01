@@ -6,7 +6,10 @@ mod sway;
 mod x11;
 
 use crate::session::Session;
-use snag_core::{monitor::CaptureTransform, overlay::WindowFrame};
+use snag_core::{
+    monitor::CaptureTransform,
+    overlay::{WindowFrame, WindowStack},
+};
 use std::{
     env,
     sync::mpsc,
@@ -18,52 +21,29 @@ use std::{
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// A decorated frame in compositor logical units, or root pixels on X11.
-/// Higher stacks are in front. Frames with unknown relative order share a stack.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct NativeFrame {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
-    pub stack: usize,
+    pub stack: WindowStack,
 }
 
 impl NativeFrame {
+    fn mapped(self, transform: CaptureTransform) -> Option<WindowFrame> {
+        Some(WindowFrame {
+            rect: transform.rect(self.x, self.y, self.width, self.height)?,
+            stack: self.stack,
+        })
+    }
+
+    #[cfg(test)]
     fn overlaps(&self, other: &Self) -> bool {
         self.x < other.x + other.width
             && other.x < self.x + self.width
             && self.y < other.y + other.height
             && other.y < self.y + self.height
-    }
-}
-
-/// A compositor may list windows in paint order within each workspace while
-/// omitting the order between workspaces. Tie the affected layers where such
-/// workspaces overlap. Individual frames keep their full capture rectangles.
-fn tie_workspace_overlaps(workspaces: &mut [Vec<NativeFrame>], first: usize) {
-    let mut uncertain = vec![false; workspaces.len()];
-    for (i, workspace) in workspaces.iter().enumerate() {
-        for (j, previous) in workspaces[..i].iter().enumerate() {
-            if workspace
-                .iter()
-                .filter(|frame| frame.stack >= first)
-                .any(|frame| {
-                    previous
-                        .iter()
-                        .any(|other| other.stack >= first && frame.overlaps(other))
-                })
-            {
-                uncertain[i] = true;
-                uncertain[j] = true;
-            }
-        }
-    }
-    for (workspace, uncertain) in workspaces.iter_mut().zip(uncertain) {
-        if uncertain {
-            for frame in workspace {
-                frame.stack = frame.stack.min(first);
-            }
-        }
     }
 }
 
@@ -157,12 +137,7 @@ pub(super) fn snapshot(
         .and_then(|provider| bounded(deadline, move || provider.read(deadline)))
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|f| {
-            Some(WindowFrame {
-                rect: transform.rect(f.x, f.y, f.width, f.height)?,
-                stack: f.stack,
-            })
-        })
+        .filter_map(|frame| frame.mapped(transform))
         .collect()
 }
 

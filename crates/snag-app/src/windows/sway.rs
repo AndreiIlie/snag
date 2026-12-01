@@ -1,7 +1,6 @@
 use super::{
-    NativeFrame,
+    NativeFrame, WindowStack,
     socket::{MAX_REPLY, Reply},
-    tie_workspace_overlaps,
 };
 use serde::Deserialize;
 use std::{env, io::Read, path::Path, time::Instant};
@@ -61,7 +60,7 @@ struct Decoration {
 }
 
 impl Node {
-    fn children(&self, stack: usize, out: &mut Vec<NativeFrame>) -> Option<()> {
+    fn children(&self, stack: usize, workspace: usize, out: &mut Vec<NativeFrame>) -> Option<()> {
         for (floating, children) in [(false, &self.nodes), (true, &self.floating_nodes)] {
             // GET_TREE removes every sibling titlebar from a stacked container's rect.
             let bars = if self.layout.as_deref() == Some("stacked") {
@@ -92,13 +91,17 @@ impl Node {
                             y: f64::from(r.y) - title,
                             width: r.width.into(),
                             height,
-                            stack: rank,
+                            stack: if rank == 0 {
+                                0.into()
+                            } else {
+                                WindowStack::in_workspace(1, workspace, rank)
+                            },
                         });
                     }
                     None if child.nodes.is_empty() && child.floating_nodes.is_empty() => {
                         return None;
                     }
-                    None => child.children(rank, out)?,
+                    None => child.children(rank, workspace, out)?,
                 }
             }
         }
@@ -110,20 +113,16 @@ fn frames(root: Node) -> Option<Vec<NativeFrame>> {
     if root.kind != "root" {
         return None;
     }
-    let mut workspaces = Vec::new();
-    for output in root.nodes {
-        for workspace in output.nodes {
-            let mut frames = Vec::new();
-            workspace.children(0, &mut frames)?;
-            if !frames.is_empty() {
-                workspaces.push(frames);
-            }
-        }
+    let mut frames = Vec::new();
+    for (index, workspace) in root
+        .nodes
+        .into_iter()
+        .flat_map(|output| output.nodes)
+        .enumerate()
+    {
+        workspace.children(0, index, &mut frames)?;
     }
-    // Floating lists belong to individual workspaces. When their windows cross
-    // outputs and overlap, GET_TREE does not give their relative scene order.
-    tie_workspace_overlaps(&mut workspaces, 1);
-    Some(workspaces.into_iter().flatten().collect())
+    Some(frames)
 }
 
 #[cfg(test)]
@@ -172,14 +171,38 @@ mod tests {
     }
 
     #[test]
-    fn cross_output_float_overlap_has_no_reliable_order() {
-        let output = |x| {
-            json!({"type":"output","nodes":[{"type":"workspace",
-            "floating_nodes":[view(x - 100), view(x)]}]})
+    fn cross_output_overlap_preserves_unrelated_float_order() {
+        use snag_core::{
+            geometry::{PixelRect, Point, ScaleFactor},
+            monitor::CaptureTransform,
+            overlay::Overlay,
+            view::View,
         };
-        let tree = json!({"type":"root","nodes":[output(-50),output(0)]});
+
+        let output = |floats: Vec<Value>| {
+            json!({"type":"output","nodes":[{"type":"workspace",
+            "floating_nodes":floats}]})
+        };
+        let tree = json!({"type":"root","nodes":[
+            output(vec![view(50),view(80),view(750)]),output(vec![view(800)])]});
         let frames = read_tree(&packet(tree)[..]).unwrap();
-        assert_eq!(frames[1].stack, frames[2].stack);
+        let size = (1000, 400);
+        let transform = CaptureTransform::root_pixels(size);
+        let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
+        overlay.set_windows(
+            frames
+                .into_iter()
+                .map(|f| f.mapped(transform).unwrap())
+                .collect(),
+            vec![],
+        );
+        let at = |x| Point { x, y: 60. };
+        assert!(!overlay.pointer_moved(at(825.)));
+        assert!(overlay.pointer_moved(at(90.)));
+        assert!(!overlay.pointer_moved(at(130.)));
+        overlay.press();
+        overlay.release();
+        assert_eq!(overlay.crop(), PixelRect::new(80, 20, 180, 100));
     }
 
     #[test]

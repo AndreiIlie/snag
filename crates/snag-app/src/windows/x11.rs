@@ -192,7 +192,7 @@ fn collect_frames(
             y: f64::from(client.origin.1) - top,
             width: f64::from(client.size.0) + left + right,
             height: f64::from(client.size.1) + top + bottom,
-            stack,
+            stack: stack.into(),
         });
     }
     Some(frames)
@@ -255,8 +255,8 @@ mod tests {
         assert_eq!(
             clipped,
             [
-                (0, PixelRect::new(0, 0, 105, 96).unwrap()),
-                (5, PixelRect::new(82, 50, 160, 120).unwrap()),
+                (0.into(), PixelRect::new(0, 0, 105, 96).unwrap()),
+                (5.into(), PixelRect::new(82, 50, 160, 120).unwrap()),
             ]
         );
         assert!(collect_frames([Some(normal())].into_iter(), None, &atoms).is_none());
