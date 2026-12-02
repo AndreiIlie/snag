@@ -1,0 +1,28 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Origin: Snag
+Label: Snag
+Suite: stable
+Codename: stable
+Date: Wed, 02 Dec 2026 16:19:08 UTC
+Architectures: amd64 arm64
+Components: main
+Description: Snag APT repository
+SHA256:
+ 6b476198161b4b0463e372548ffc6e25e61dbc1d79b9aef9cdef17da3c5fb122              835 main/binary-amd64/Packages
+ d4749fd3dd70750e776886cd14c2e292d4b7da8b990759c689ccefd50b995f2a              536 main/binary-amd64/Packages.gz
+ 5a1bfa9cc80a4ec4c555538567145081609d5f5fcb919b1e0e3f40ae0a1c7d97              835 main/binary-arm64/Packages
+ 939761a842555afb9e58ab57a61b2746f0f7f6d77c425187a89950439b9236a9              534 main/binary-arm64/Packages.gz
+SHA512:
+ 47908062cd5f41a94fb3cdeeddf0471793f1fd5c374115741785130230a4ed3ad6c343e24a8cd3617448d45f395eafcf3b9110fd52be0e3fd7f50425df567a25              835 main/binary-amd64/Packages
+ db34664c7bd8dd97f1a024a9a115a39f0c45164b0d90bf1fd63b235b3b389a055c7915f531ec3faeeefd4849b8db610ac16ee64de53a9ead215c3a05bb275aa6              536 main/binary-amd64/Packages.gz
+ 1fa75feb15fecee975889bbf527581d5104852bbfba5dd610fb51d94c7e65f5f3d7084917db5ba4a6712ce727f3bee4ac6e1cedb411163ca49956cf6feceb850              835 main/binary-arm64/Packages
+ 0579d991ff85a42a1c8fb0c1f01168e3ffc6b0441c4de86daff475718ab6ad1f0b5a552fb7d5c696dfc1c1687f0af9d8d904181eb5ac1f66ded0cc65aa7a813f              534 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYIAB0WIQTDaPVgFDptyUZhBZ3973fxsP8kfgUCaxBE/AAKCRD973fxsP8k
+flKzAP9UNHcrmOxOqIfzF3T14GSa9TJTIyV1QGNg9rsmzMfxmgD/V5PCidXVmcQt
+AdxOmZLrkyfQ9BTzhVmrCuBsxPyq0w4=
+=pkf/
+-----END PGP SIGNATURE-----
