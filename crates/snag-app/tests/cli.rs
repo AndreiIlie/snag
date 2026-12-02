@@ -66,6 +66,35 @@ fn clipboard_helper_reports_no_display_before_loading_config() {
 }
 
 #[test]
+fn clipboard_helper_rejects_truncated_png_before_checking_display() {
+    use snag_core::{export::encode_png, image::RgbaImage};
+    use std::{io::Write, os::unix::process::CommandExt, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snag"))
+        .process_group(0)
+        .arg("--serve-clipboard")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let png = encode_png(&RgbaImage::new(1, 1, vec![255; 4]).unwrap(), None).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&png[..png.len() - 1])
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let status = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(status, "error: incomplete or invalid PNG input\n");
+}
+
+#[test]
 fn clipboard_helper_must_run_alone() {
     for flag in ["full", "--copy", "--delay", "--help"] {
         let result = Command::new(env!("CARGO_BIN_EXE_snag"))

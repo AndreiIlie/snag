@@ -67,6 +67,61 @@ pub fn run() -> Result<()> {
     )
 }
 
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const IEND_CRC: [u8; 4] = [0xAE, 0x42, 0x60, 0x82];
+const INVALID_PNG: &str = "incomplete or invalid PNG input";
+
+fn validate_png(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Err("empty PNG input".into());
+    }
+    let Some(mut rest) = bytes.strip_prefix(&PNG_SIGNATURE) else {
+        return Err(INVALID_PNG.into());
+    };
+    let mut first = true;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    while !rest.is_empty() {
+        if saw_iend || rest.len() < 8 {
+            return Err(INVALID_PNG.into());
+        }
+        let length = u32::from_be_bytes(rest[..4].try_into().unwrap());
+        let chunk_type: [u8; 4] = rest[4..8].try_into().unwrap();
+        if length > i32::MAX as u32 || !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return Err(INVALID_PNG.into());
+        }
+        let Some(body_len) = usize::try_from(length).ok().and_then(|n| n.checked_add(4)) else {
+            return Err(INVALID_PNG.into());
+        };
+        let Some((body, tail)) = rest[8..].split_at_checked(body_len) else {
+            return Err(INVALID_PNG.into());
+        };
+        if first {
+            if &chunk_type != b"IHDR" || length != 13 {
+                return Err(INVALID_PNG.into());
+            }
+            first = false;
+        } else if &chunk_type == b"IHDR" {
+            return Err(INVALID_PNG.into());
+        }
+        match &chunk_type {
+            b"IDAT" => saw_idat = true,
+            b"IEND" => {
+                if length != 0 || body != IEND_CRC {
+                    return Err(INVALID_PNG.into());
+                }
+                saw_iend = true;
+            }
+            _ => (),
+        }
+        rest = tail;
+    }
+    if !saw_idat || !saw_iend {
+        return Err(INVALID_PNG.into());
+    }
+    Ok(())
+}
+
 fn serve(
     mut input: impl Read,
     mut status: impl Write,
@@ -76,9 +131,7 @@ fn serve(
     let result = (|| -> Result<Claim> {
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
-        if bytes.is_empty() {
-            return Err("empty PNG input".into());
-        }
+        validate_png(&bytes)?;
         let png = Png::new(bytes);
         let mut failures = Vec::new();
         for &backend in candidates(session) {
@@ -105,7 +158,11 @@ fn serve(
             return Err(error.into());
         }
         Err(e) => {
-            report_error(&mut status, &e.to_string())?;
+            if let Err(report_err) = report_error(&mut status, &e.to_string())
+                && report_err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(report_err.into());
+            }
             return Err(e);
         }
     };
@@ -138,6 +195,11 @@ mod tests {
         }
     }
 
+    fn valid_png() -> Vec<u8> {
+        use snag_core::{export::encode_png, image::RgbaImage};
+        encode_png(&RgbaImage::new(1, 1, vec![255; 4]).unwrap(), None).unwrap()
+    }
+
     #[test]
     fn session_selects_clipboard_candidates_in_order() {
         for (session, expected) in [
@@ -155,6 +217,8 @@ mod tests {
 
     #[test]
     fn confirms_claim_before_ready_and_exits_on_ownership_loss() {
+        let expected = valid_png();
+        let input = expected.clone();
         let (mut reader, status) = UnixStream::pair().unwrap();
         let (attempted, attempting) = mpsc::channel();
         let (confirm, confirmed) = mpsc::channel();
@@ -162,12 +226,12 @@ mod tests {
         let mut lost = Some(lost);
         let helper = thread::spawn(move || {
             serve(
-                &b"png"[..],
+                input.as_slice(),
                 status,
                 Session::Wayland { x11: true },
                 |backend, png| {
                     attempted.send(backend).unwrap();
-                    assert_eq!(png.as_slice(), b"png");
+                    assert_eq!(png.as_slice(), expected.as_slice());
                     if backend == Backend::Wayland {
                         return Err("unavailable".into());
                     }
@@ -196,12 +260,13 @@ mod tests {
 
     #[test]
     fn reports_supersession_before_draining_without_trying_x11() {
+        let input = valid_png();
         let (reader, status) = UnixStream::pair().unwrap();
         let (finish, pending) = mpsc::channel();
         let helper = thread::spawn(move || {
             let mut pending = Some(pending);
             serve(
-                &b"png"[..],
+                input.as_slice(),
                 status,
                 Session::Wayland { x11: true },
                 |backend, _| {
@@ -228,12 +293,13 @@ mod tests {
 
     #[test]
     fn serves_the_confirmed_owner_when_the_ready_reader_has_closed() {
+        let input = valid_png();
         let (reader, status) = UnixStream::pair().unwrap();
         drop(reader);
         let (replace, lost) = mpsc::channel();
         drop(replace);
         let mut lost = Some(lost);
-        let result = serve(&b"png"[..], status, Session::X11, |_, _| {
+        let result = serve(input.as_slice(), status, Session::X11, |_, _| {
             Ok(Claim::Owned(Box::new(FakeOwner(lost.take().unwrap()))))
         });
         assert!(result.unwrap_err().is::<mpsc::RecvError>());
@@ -241,10 +307,11 @@ mod tests {
 
     #[test]
     fn reports_claim_errors_and_refuses_empty_input() {
+        let input = valid_png();
         let mut status = Vec::new();
         let session = Session::Wayland { x11: true };
         assert!(
-            serve(&b"png"[..], &mut status, session, |backend, _| {
+            serve(input.as_slice(), &mut status, session, |backend, _| {
                 Err(match backend {
                     Backend::Wayland => "missing protocol",
                     Backend::X11 => "unreachable",
@@ -260,5 +327,55 @@ mod tests {
         status.clear();
         assert!(serve(&[][..], &mut status, session, |_, _| panic!("empty claim")).is_err());
         assert_eq!(status, b"error: empty PNG input\n");
+    }
+
+    #[test]
+    fn rejects_truncated_and_invalid_png_before_claiming() {
+        let png = valid_png();
+        let session = Session::Wayland { x11: true };
+        let expected_status = format!("error: {INVALID_PNG}\n");
+        let mut status = Vec::new();
+
+        for len in 1..png.len() {
+            status.clear();
+            let err = serve(&png[..len], &mut status, session, |_, _| {
+                panic!("claimed truncated PNG of length {len}")
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), INVALID_PNG);
+            assert_eq!(status, expected_status.as_bytes());
+        }
+
+        let mut bad_iend_crc = png.clone();
+        *bad_iend_crc.last_mut().unwrap() ^= 1;
+        let without_idat = [&png[..33], &png[png.len() - 12..]].concat();
+        let duplicate_ihdr = [&png[..33], &png[8..33], &png[33..]].concat();
+        let trailing = [png.as_slice(), &[0]].concat();
+        for invalid in [
+            b"png".to_vec(),
+            bad_iend_crc,
+            without_idat,
+            duplicate_ihdr,
+            trailing,
+        ] {
+            status.clear();
+            let err = serve(invalid.as_slice(), &mut status, session, |_, _| {
+                panic!("claimed invalid PNG")
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), INVALID_PNG);
+            assert_eq!(status, expected_status.as_bytes());
+        }
+
+        let (reader, closed_status) = UnixStream::pair().unwrap();
+        drop(reader);
+        let err = serve(
+            &png[..png.len() - 1],
+            closed_status,
+            Session::X11,
+            |_, _| panic!("claimed truncated PNG after launcher exit"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), INVALID_PNG);
     }
 }
