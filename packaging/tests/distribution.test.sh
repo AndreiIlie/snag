@@ -212,9 +212,11 @@ EOF
 deb_v1_amd64="$work/snag.deb"
 deb_v1_arm64="$work/snag_0.1.0_arm64.deb"
 deb_v2_amd64="$work/snag_0.2.0_amd64.deb"
+deb_v2_arm64="$work/snag_0.2.0_arm64.deb"
 make_mock_deb "0.1.0" "amd64" "$deb_v1_amd64"
 make_mock_deb "0.1.0" "arm64" "$deb_v1_arm64"
 make_mock_deb "0.2.0" "amd64" "$deb_v2_amd64"
+make_mock_deb "0.2.0" "arm64" "$deb_v2_arm64"
 
 # Generate passphrase-less Ed25519 signing key.
 gpg_nopass="$work/gpg-nopass"
@@ -243,13 +245,14 @@ fi
 
 # Second release preserves prior .deb in pool/ and Packages.
 APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
-    --repo-dir "$apt_repo" "$deb_v2_amd64"
+    --repo-dir "$apt_repo" "$deb_v2_amd64" "$deb_v2_arm64"
 
 [ -f "$apt_repo/.nojekyll" ] || fail "missing .nojekyll"
 [ -s "$apt_repo/snag.gpg" ] || fail "missing snag.gpg"
 [ -f "$apt_repo/pool/main/s/snag/snag_0.1.0_amd64.deb" ] || fail "v1 amd64 deb missing canonical name in pool"
 [ -f "$apt_repo/pool/main/s/snag/snag_0.2.0_amd64.deb" ] || fail "v2 amd64 deb missing from pool"
 [ -f "$apt_repo/pool/main/s/snag/snag_0.1.0_arm64.deb" ] || fail "v1 arm64 deb missing from pool"
+[ -f "$apt_repo/pool/main/s/snag/snag_0.2.0_arm64.deb" ] || fail "v2 arm64 deb missing from pool"
 
 grep -q '^Hash: SHA256$' "$apt_repo/dists/stable/InRelease" \
     || fail "InRelease must be signed with SHA256 digest"
@@ -324,6 +327,7 @@ grep -q "https://andreiilie.github.io/snag stable main" "$apt_sandbox/etc/apt/so
 sed -i "s|https://andreiilie.github.io/snag|file://$apt_repo|g" \
     "$apt_sandbox/etc/apt/sources.list.d/snag.list"
 
+host_deb_arch=$(dpkg --print-architecture)
 apt-get \
     -o "Dir::Etc=$apt_sandbox/etc/apt" \
     -o "Dir::Etc::sourcelist=$apt_sandbox/etc/apt/sources.list" \
@@ -331,7 +335,7 @@ apt-get \
     -o "Dir::State=$apt_sandbox/var/lib/apt" \
     -o "Dir::State::status=$apt_sandbox/var/lib/dpkg/status" \
     -o "Dir::Cache=$apt_sandbox/var/cache/apt" \
-    -o "APT::Architecture=amd64" \
+    -o "APT::Architecture=$host_deb_arch" \
     -o "Acquire::AllowInsecureRepositories=false" \
     update >/dev/null 2>&1 || fail "apt-get update failed on signed APT repo"
 
@@ -342,7 +346,7 @@ policy=$(apt-cache \
     -o "Dir::State=$apt_sandbox/var/lib/apt" \
     -o "Dir::State::status=$apt_sandbox/var/lib/dpkg/status" \
     -o "Dir::Cache=$apt_sandbox/var/cache/apt" \
-    -o "APT::Architecture=amd64" \
+    -o "APT::Architecture=$host_deb_arch" \
     policy snag)
 printf '%s\n' "$policy" | grep -q 'Candidate: 0\.2\.0' || fail "apt-cache did not select 0.2.0"
 printf '%s\n' "$policy" | grep -q '0\.1\.0' || fail "apt-cache did not retain 0.1.0"
@@ -516,7 +520,16 @@ cp "$root/packaging/snag.svg" "$custom_stage/snag.svg"
 for f in $SNAG_GNOME_EXT_FILES; do
     cp "$root/packaging/gnome-shell/$uuid/$f" "$custom_stage/gnome-shell/$custom_uuid/$f"
 done
-sed -i "s|$uuid|$custom_uuid|g" "$custom_stage/gnome-shell/$custom_uuid/metadata.json"
+# Use valid multi-line JSON with a nested object containing a decoy "uuid" before top-level "uuid".
+cat > "$custom_stage/gnome-shell/$custom_uuid/metadata.json" <<EOF
+{
+    "related": { "uuid": "decoy@example.invalid" },
+    "uuid":
+        "$custom_uuid",
+    "name": "Custom Snag Extension",
+    "shell-version": ["50"]
+}
+EOF
 
 custom_rel="$work/custom-release"
 mkdir -p "$custom_rel"
@@ -537,7 +550,7 @@ custom_out=$(
 printf '%s\n' "$custom_out" | grep -q "gnome-extensions enable $custom_uuid" \
     || fail "install.sh enable hint did not use discovered extension UUID"
 
-# Mismatched directory name vs metadata.json uuid must be rejected.
+# Nested matching "uuid" before a mismatched top-level "uuid" must still be rejected.
 mismatch_stage="$work/mismatch-ext/snag-${version}-linux-${host_arch}"
 mkdir -p "$mismatch_stage/gnome-shell/$custom_uuid"
 cp "$dummy_bin_v2" "$mismatch_stage/snag"
@@ -546,6 +559,14 @@ cp "$root/packaging/snag.svg" "$mismatch_stage/snag.svg"
 for f in $SNAG_GNOME_EXT_FILES; do
     cp "$root/packaging/gnome-shell/$uuid/$f" "$mismatch_stage/gnome-shell/$custom_uuid/$f"
 done
+cat > "$mismatch_stage/gnome-shell/$custom_uuid/metadata.json" <<EOF
+{
+    "related": { "uuid": "$custom_uuid" },
+    "uuid": "$uuid",
+    "name": "Mismatched Extension",
+    "shell-version": ["50"]
+}
+EOF
 mismatch_rel="$work/mismatch-release"
 mkdir -p "$mismatch_rel"
 tar -C "$work/mismatch-ext" -czf "$mismatch_rel/snag-${version}-linux-${host_arch}.tar.gz" \
