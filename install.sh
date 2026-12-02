@@ -1,8 +1,20 @@
 #!/bin/sh
-# Install the latest Snag Linux release into the current user's XDG directories without sudo.
+# Install Snag on Linux. On Debian, Ubuntu and their derivatives, add the signed Snag APT
+# repository and install the package. Elsewhere, or with --user, install the latest release
+# into the current user's XDG directories without sudo.
 set -eu
 
 REPO_URL="https://github.com/AndreiIlie/snag"
+APT_URL="https://andreiilie.github.io/snag"
+EXT_UUID="snag-window-bounds@andreiilie.github.io"
+
+TMP_DIR=""
+TMP_INSTALL_FILE=""
+
+cleanup() {
+    [ -z "$TMP_INSTALL_FILE" ] || rm -f -- "$TMP_INSTALL_FILE"
+    [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
+}
 
 die() {
     printf 'snag install: %s\n' "$1" >&2
@@ -122,22 +134,69 @@ install_file() {
     TMP_INSTALL_FILE=""
 }
 
-main() {
-    [ -n "${HOME:-}" ] || die "HOME is not set"
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 
+# A user install shadows the package: ~/.local/bin comes before /usr/bin in PATH, and
+# user launchers, icons and GNOME Shell extensions take precedence over system ones.
+warn_user_install() {
+    _data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+    _found=""
+    for _user_file in \
+        "${XDG_BIN_HOME:-$HOME/.local/bin}/snag" \
+        "$_data_dir/applications/snag.desktop" \
+        "$_data_dir/icons/hicolor/scalable/apps/snag.svg" \
+        "$_data_dir/gnome-shell/extensions/$EXT_UUID"
+    do
+        if [ -e "$_user_file" ] || [ -L "$_user_file" ]; then
+            _found="$_found $(shell_quote "$_user_file")"
+        fi
+    done
+    [ -n "$_found" ] || return 0
+    printf 'An earlier user install of Snag runs instead of the APT package. Remove it with:\n' >&2
+    printf '  rm -rf%s\n' "$_found" >&2
+}
+
+install_apt() {
+    deb_arch=$(dpkg --print-architecture)
+    case "$deb_arch" in
+        amd64|arm64) ;;
+        *) die "unsupported Debian architecture: $deb_arch (expected amd64 or arm64)" ;;
+    esac
+    if [ "$(id -u)" -eq 0 ]; then
+        sudo=""
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo="sudo"
+    else
+        die "installing with APT needs root or sudo; rerun as root, or pass --user for a user install"
+    fi
+    downloader=$(choose_downloader)
+
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.snag-install.XXXXXXXX")
+
+    printf 'Adding the Snag APT repository...\n'
+    download_file "$downloader" "${APT_URL}/snag.gpg" "$TMP_DIR/snag.gpg"
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/snag.gpg] %s stable main\n' \
+        "$deb_arch" "$APT_URL" > "$TMP_DIR/snag.list"
+    $sudo install -d -m 755 /etc/apt/keyrings
+    $sudo install -m 644 "$TMP_DIR/snag.gpg" /etc/apt/keyrings/snag.gpg
+    $sudo install -m 644 "$TMP_DIR/snag.list" /etc/apt/sources.list.d/snag.list
+    $sudo apt-get update
+    # Under `curl ... | sh`, standard input is this script, so apt-get must not read it.
+    $sudo apt-get install -y snag < /dev/null
+
+    printf 'Installed snag from the Snag APT repository. sudo apt upgrade installs updates.\n'
+    warn_user_install
+    printf 'GNOME Wayland users: sign out and back in if needed, then enable the extension:\n'
+    printf '  gnome-extensions enable %s\n' "$EXT_UUID"
+}
+
+install_user() {
     arch=$(detect_arch)
     downloader=$(choose_downloader)
     tag=$(resolve_latest_tag "$downloader")
     release_base="${REPO_URL}/releases/download/${tag}"
-
-    TMP_DIR=""
-    TMP_INSTALL_FILE=""
-    cleanup() {
-        [ -z "$TMP_INSTALL_FILE" ] || rm -f -- "$TMP_INSTALL_FILE"
-        [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
-    }
-    trap cleanup 0
-    trap 'exit 1' HUP INT TERM
 
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.snag-install.XXXXXXXX")
 
@@ -212,6 +271,27 @@ main() {
     esac
     printf 'GNOME Wayland users: sign out and back in if needed, then enable the extension:\n'
     printf '  gnome-extensions enable %s\n' "$ext_uuid"
+}
+
+main() {
+    user_install=0
+    for arg in "$@"; do
+        case "$arg" in
+            --user) user_install=1 ;;
+            *) die "unknown option: $arg (use --user for a user install)" ;;
+        esac
+    done
+    [ -n "${HOME:-}" ] || die "HOME is not set"
+
+    trap cleanup 0
+    trap 'exit 1' HUP INT TERM
+
+    if [ "$user_install" -eq 0 ] && command -v apt-get >/dev/null 2>&1 \
+        && command -v dpkg >/dev/null 2>&1; then
+        install_apt
+    else
+        install_user
+    fi
 }
 
 main "$@"

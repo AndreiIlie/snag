@@ -11,6 +11,7 @@ mod save_dialog;
 mod session;
 #[cfg(test)]
 mod tests;
+mod update;
 mod windows;
 
 use cli::Command;
@@ -27,6 +28,9 @@ use std::{
 fn execute(command: Command) -> Result<(), Box<dyn Error>> {
     if command == Command::ServeClipboard {
         return clipboard::serve::run();
+    }
+    if command == Command::Update {
+        return update::run();
     }
     let config = Config::load(&config_path()?)?;
     let session = session::Session::current();

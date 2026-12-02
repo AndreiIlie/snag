@@ -89,7 +89,9 @@ pub fn run(
         Command::Full { delay_ms, .. } | Command::Gui { delay_ms, .. } => {
             delay_ms.unwrap_or(config.capture.delay_ms)
         }
-        Command::ServeClipboard => unreachable!("helper mode is dispatched before capture"),
+        Command::ServeClipboard | Command::Update => {
+            unreachable!("helper and update modes are dispatched before capture")
+        }
     };
     if delay > 0 {
         (clock.sleep)(Duration::from_millis(delay));
@@ -141,7 +143,7 @@ pub fn run(
                 }
             }
         }
-        Command::ServeClipboard => unreachable!(),
+        Command::ServeClipboard | Command::Update => unreachable!(),
     };
     let png = encode_annotated_png(&shot.image, &annotations, crop).map_err(RunError::Export)?;
     deliver(&png, file, copy, clipboard)

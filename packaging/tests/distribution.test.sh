@@ -271,7 +271,8 @@ grep -q '^Version: 0\.2\.0$' "$apt_repo/dists/stable/main/binary-amd64/Packages"
 grep -q '^Version: 0\.1\.0$' "$apt_repo/dists/stable/main/binary-arm64/Packages" \
     || fail "0.1.0 missing from arm64 Packages"
 
-# Exercise the actual APT setup commands from README.md twice under umask 077, then run apt-get update.
+# Run install.sh's APT path twice under umask 077 with stub sudo, curl and apt-get and
+# /etc/apt redirected to a sandbox, then run apt-get update against the configured source.
 apt_sandbox="$work/apt-sandbox"
 mkdir -p \
     "$apt_sandbox/etc/apt/sources.list.d" \
@@ -282,52 +283,96 @@ mkdir -p \
 : > "$apt_sandbox/var/lib/dpkg/status"
 : > "$apt_sandbox/etc/apt/sources.list"
 
-readme_apt_script="$work/readme-apt-setup.sh"
-awk '
-    /^### Debian or Ubuntu \(APT repository\)/ { in_sec = 1; next }
-    in_sec && /^```sh$/ { in_code = 1; next }
-    in_code && /^```$/ { exit }
-    in_code && !/^sudo apt / { print }
-' "$root/README.md" | sed "s|/etc/apt|$apt_sandbox/etc/apt|g" > "$readme_apt_script"
-[ -s "$readme_apt_script" ] || fail "could not extract APT setup commands from README.md"
+apt_install="$work/install-apt.sh"
+sed "s|/etc/apt|$apt_sandbox/etc/apt|g" "$root/install.sh" > "$apt_install"
 
-readme_stubs="$work/readme-stubs"
-mkdir -p "$readme_stubs"
-cat > "$readme_stubs/sudo" <<'EOF'
+apt_stubs="$work/apt-stubs"
+mkdir -p "$apt_stubs"
+cat > "$apt_stubs/sudo" <<'EOF'
 #!/bin/sh
 exec "$@"
 EOF
-cat > "$readme_stubs/curl" <<'EOF'
+cat > "$apt_stubs/curl" <<'EOF'
 #!/bin/sh
 set -eu
 out=""
+url=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o) out=$2; shift 2 ;;
-        *) shift ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
     esac
 done
+if [ "$url" != "https://andreiilie.github.io/snag/snag.gpg" ]; then
+    printf 'unexpected url: %s\n' "$url" >&2
+    exit 1
+fi
 cp "$APT_REPO_DIR/snag.gpg" "$out"
 EOF
-chmod 755 "$readme_stubs/sudo" "$readme_stubs/curl"
+cat > "$apt_stubs/apt-get" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$APT_GET_LOG"
+EOF
+chmod 755 "$apt_stubs/sudo" "$apt_stubs/curl" "$apt_stubs/apt-get"
 
-(
-    umask 077
-    APT_REPO_DIR="$apt_repo" PATH="$readme_stubs:$PATH" sh -eu "$readme_apt_script"
-    APT_REPO_DIR="$apt_repo" PATH="$readme_stubs:$PATH" sh -eu "$readme_apt_script"
-)
+apt_home="$work/apt-home"
+apt_log="$work/apt-get.log"
+mkdir -p "$apt_home"
+# Prints the installer's standard error; its standard output is discarded.
+run_apt_install() {
+    (
+        umask 077
+        env -u XDG_BIN_HOME -u XDG_DATA_HOME HOME="$apt_home" APT_REPO_DIR="$apt_repo" \
+            APT_GET_LOG="$apt_log" PATH="$apt_stubs:$PATH" sh < "$apt_install" 2>&1 >/dev/null
+    )
+}
+
+first_err=$(run_apt_install)
+assert_eq "$first_err" "" "APT install output on standard error without a user install"
+
+# An earlier user install is named with its removal command, and nothing is deleted.
+mkdir -p "$apt_home/.local/bin" "$apt_home/.local/share/applications"
+printf 'old\n' > "$apt_home/.local/bin/snag"
+printf 'old\n' > "$apt_home/.local/share/applications/snag.desktop"
+second_err=$(run_apt_install)
+assert_eq "$second_err" "An earlier user install of Snag runs instead of the APT package. Remove it with:
+  rm -rf '$apt_home/.local/bin/snag' '$apt_home/.local/share/applications/snag.desktop'" \
+    "APT install warning about an earlier user install"
+[ -f "$apt_home/.local/bin/snag" ] && [ -f "$apt_home/.local/share/applications/snag.desktop" ] \
+    || fail "APT install must not delete user install files"
+
+assert_eq "$(cat "$apt_log")" "update
+install -y snag
+update
+install -y snag" "install.sh apt-get calls"
 assert_eq "$(stat -c '%a' "$apt_sandbox/etc/apt/keyrings/snag.gpg")" "644" \
-    "README keyring mode under umask 077"
+    "install.sh keyring mode under umask 077"
 assert_eq "$(stat -c '%a' "$apt_sandbox/etc/apt/sources.list.d/snag.list")" "644" \
-    "README APT source list mode under umask 077"
+    "install.sh APT source list mode under umask 077"
 assert_file_eq "$apt_sandbox/etc/apt/keyrings/snag.gpg" "$apt_repo/snag.gpg"
-grep -q "https://andreiilie.github.io/snag stable main" "$apt_sandbox/etc/apt/sources.list.d/snag.list" \
-    || fail "README APT source list missing expected URL"
+host_deb_arch=$(dpkg --print-architecture)
+assert_eq "$(cat "$apt_sandbox/etc/apt/sources.list.d/snag.list")" \
+    "deb [arch=$host_deb_arch signed-by=$apt_sandbox/etc/apt/keyrings/snag.gpg] https://andreiilie.github.io/snag stable main" \
+    "install.sh APT source list"
+
+# Without root or sudo, the APT path stops and suggests --user.
+if [ "$(id -u)" -ne 0 ]; then
+    nosudo_bin="$work/nosudo-bin"
+    mkdir -p "$nosudo_bin"
+    for tool in sh id dpkg; do
+        ln -s "$(command -v "$tool")" "$nosudo_bin/$tool"
+    done
+    ln -s "$apt_stubs/apt-get" "$nosudo_bin/apt-get"
+    nosudo_err=$(HOME="$apt_home" PATH="$nosudo_bin" sh < "$apt_install" 2>&1 >/dev/null || true)
+    assert_eq "$nosudo_err" \
+        "snag install: installing with APT needs root or sudo; rerun as root, or pass --user for a user install" \
+        "APT install without root or sudo"
+fi
 
 sed -i "s|https://andreiilie.github.io/snag|file://$apt_repo|g" \
     "$apt_sandbox/etc/apt/sources.list.d/snag.list"
 
-host_deb_arch=$(dpkg --print-architecture)
 apt-get \
     -o "Dir::Etc=$apt_sandbox/etc/apt" \
     -o "Dir::Etc::sourcelist=$apt_sandbox/etc/apt/sources.list" \
@@ -403,9 +448,10 @@ if (unset APT_GPG_PRIVATE_KEY; sh "$root/packaging/build-apt-repo.sh" \
     --repo-dir "$work/apt-nokey" "$deb_v1_amd64" >/dev/null 2>&1); then
     fail "build-apt-repo.sh should fail without signing key"
 fi
-printf 'ok: signed APT repository, atomic signing safety, and apt-get verification\n'
+printf 'ok: signed APT repository, atomic signing safety, install.sh APT path, and apt-get verification\n'
 
-# 4. install.sh end-to-end (fresh install, atomic upgrade, dir guard, checksum, wget [following], arch guard).
+# 4. install.sh --user end-to-end (fresh install, atomic upgrade, dir guard, checksum, arch guard), and the
+#    user install without --user where apt-get is missing (wget [following]).
 if [ "$host_arch" = "x86_64" ]; then
     tb_host=$tb1
 else
@@ -455,7 +501,7 @@ user_home="$work/user-home"
 user_tmp="$work/user-tmp"
 mkdir -p "$user_home" "$user_tmp"
 
-# Simulate `curl ... | sh` via stdin.
+# Simulate `curl ... | sh -s -- --user` via stdin.
 HOME="$user_home" \
 XDG_BIN_HOME="$user_home/.local/bin" \
 XDG_DATA_HOME="$user_home/.local/share" \
@@ -463,7 +509,7 @@ TMPDIR="$user_tmp" \
 FAKE_RELEASE_DIR="$release_dir" \
 FAKE_RELEASE_VERSION="$version" \
 PATH="$stub_bin:$PATH" \
-sh < "$root/install.sh" >/dev/null
+sh -s -- --user < "$root/install.sh" >/dev/null
 
 [ -x "$user_home/.local/bin/snag" ] || fail "snag binary not installed or not executable"
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v1" "installed binary execution"
@@ -500,7 +546,7 @@ TMPDIR="$user_tmp" \
 FAKE_RELEASE_DIR="$release_dir" \
 FAKE_RELEASE_VERSION="$version" \
 PATH="$stub_bin:$PATH" \
-sh < "$root/install.sh" >/dev/null
+sh -s -- --user < "$root/install.sh" >/dev/null
 
 new_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
 [ "$old_inode" != "$new_inode" ] || fail "upgrade overwrote binary in place instead of atomic rename"
@@ -539,7 +585,7 @@ custom_out=$(
     FAKE_RELEASE_DIR="$custom_rel" \
     FAKE_RELEASE_VERSION="$custom_ver" \
     PATH="$stub_bin:$PATH" \
-    sh < "$root/install.sh"
+    sh -s -- --user < "$root/install.sh"
 )
 [ -f "$custom_home/.local/share/gnome-shell/extensions/$custom_uuid/extension.js" ] \
     || fail "install.sh did not discover extension UUID from archive"
@@ -556,7 +602,7 @@ if HOME="$dir_home" \
     FAKE_RELEASE_DIR="$release_dir" \
     FAKE_RELEASE_VERSION="$version" \
     PATH="$stub_bin:$PATH" \
-    sh < "$root/install.sh" >/dev/null 2>&1; then
+    sh -s -- --user < "$root/install.sh" >/dev/null 2>&1; then
     fail "install.sh should fail when destination binary path is a directory"
 fi
 dir_contents=$(find "$dir_home/.local/bin/snag" -mindepth 1)
@@ -572,12 +618,13 @@ if HOME="$user_home" \
     FAKE_RELEASE_DIR="$release_dir" \
     FAKE_RELEASE_VERSION="$version" \
     PATH="$stub_bin:$PATH" \
-    sh < "$root/install.sh" >/dev/null 2>&1; then
+    sh -s -- --user < "$root/install.sh" >/dev/null 2>&1; then
     fail "install.sh should reject SHA-256 mismatch"
 fi
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "binary preserved after checksum failure"
 
 # Restore valid SHA256SUMS and test wget fallback including GNU Wget's "[following]" status line.
+# Without apt-get on PATH and without --user, install.sh still installs for the user.
 (cd "$release_dir" && sha256sum "$(basename "$tb_v2")" > SHA256SUMS)
 wget_bin="$work/wget-bin"
 mkdir -p "$wget_bin"
@@ -638,10 +685,10 @@ arch_err=$(
     FAKE_RELEASE_DIR="$release_dir" \
     FAKE_RELEASE_VERSION="$version" \
     PATH="$bad_arch_bin:$stub_bin:$PATH" \
-    sh < "$root/install.sh" 2>&1 >/dev/null || true
+    sh -s -- --user < "$root/install.sh" 2>&1 >/dev/null || true
 )
 printf '%s\n' "$arch_err" | grep -q 'unsupported architecture: i686' \
     || fail "expected unsupported architecture error, got: $arch_err"
 
-printf 'ok: install.sh fresh install, atomic upgrade, dynamic UUID, dir guard, checksum, wget fallback, arch guard\n'
+printf 'ok: install.sh --user fresh install, atomic upgrade, dynamic UUID, dir guard, checksum, arch guard, non-Debian wget install\n'
 printf 'ALL DISTRIBUTION TESTS PASSED\n'

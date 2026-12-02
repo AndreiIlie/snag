@@ -30,6 +30,8 @@ enum Mode {
     Gui,
     /// Capture the full screen.
     Full,
+    /// Update a user install to the latest release.
+    Update,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +47,7 @@ pub enum Command {
         destination: Destination,
         delay_ms: Option<u64>,
     },
+    Update,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,6 +74,20 @@ impl Command {
             };
         }
         let args = Args::try_parse_from(args)?;
+        if matches!(args.mode, Some(Mode::Update)) {
+            return if args.output.is_none()
+                && !args.copy
+                && args.delay.is_none()
+                && !args.accept_on_select
+            {
+                Ok(Self::Update)
+            } else {
+                Err(Args::command().error(
+                    ErrorKind::ArgumentConflict,
+                    "update takes no capture options",
+                ))
+            };
+        }
         if !matches!(args.mode, Some(Mode::Full)) {
             return Ok(Self::Gui {
                 output: args.output,
@@ -163,6 +180,22 @@ mod tests {
                     accept_on_select: true,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn parses_update_only_without_capture_options() {
+        assert_eq!(
+            Command::parse_from(["snag", "update"]).unwrap(),
+            Command::Update
+        );
+        for args in [
+            &["snag", "update", "--copy"][..],
+            &["snag", "--output", "shot", "update"],
+            &["snag", "update", "--delay", "0"],
+            &["snag", "update", "--accept-on-select"],
+        ] {
+            assert_eq!(Command::parse_from(args).unwrap_err().exit_code(), 2);
         }
     }
 

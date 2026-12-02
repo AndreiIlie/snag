@@ -4,24 +4,17 @@ Snag captures your Linux desktop and lets you crop and annotate the image before
 
 ## Installation
 
-### Quick install (Linux, no sudo)
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AndreiIlie/snag/main/install.sh | sh
 ```
 
-This downloads the latest Linux release (`x86_64` or `aarch64`), verifies its SHA-256 checksum, and installs `snag` to `~/.local/bin/snag` along with the desktop launcher, icon, and optional GNOME Shell extension under `~/.local/share/`. Include `~/.local/bin` in your desktop session's `PATH` so launchers and shortcuts can find `snag`.
+On Debian, Ubuntu and their derivatives, the script adds the signed Snag APT repository and installs the `snag` package with `sudo`. `sudo apt upgrade` then keeps Snag up to date. The package installs the binary, Snag launcher, icon, copyright notices and optional Snag Window Bounds extension for GNOME Shell 50.
 
-### Debian or Ubuntu (APT repository)
+On other distributions, the script installs the latest Linux release (`x86_64` or `aarch64`) for your account without sudo after verifying its SHA-256 checksum. It places `snag` in `~/.local/bin` and the desktop launcher, icon and optional GNOME Shell extension under `~/.local/share/`. Include `~/.local/bin` in your desktop session's `PATH` so launchers and shortcuts can find `snag`. Run `snag update` to install the latest release. To install this way on Debian or Ubuntu, pass `--user`.
 
 ```sh
-sudo install -dm755 /etc/apt/keyrings
-(key=$(mktemp); trap 'rm -f "$key"' 0; curl -fsSL https://andreiilie.github.io/snag/snag.gpg -o "$key" && sudo install -m644 "$key" /etc/apt/keyrings/snag.gpg)
-(list=$(mktemp); trap 'rm -f "$list"' 0; printf 'deb [arch=%s signed-by=/etc/apt/keyrings/snag.gpg] https://andreiilie.github.io/snag stable main\n' "$(dpkg --print-architecture)" > "$list" && sudo install -m644 "$list" /etc/apt/sources.list.d/snag.list)
-sudo apt update && sudo apt install snag
+curl -fsSL https://raw.githubusercontent.com/AndreiIlie/snag/main/install.sh | sh -s -- --user
 ```
-
-The package installs the binary, Snag launcher, icon, copyright notices, and optional Snag Window Bounds extension for GNOME Shell 50, and receives updates through `apt upgrade`.
 
 ### Build from source
 
