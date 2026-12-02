@@ -138,21 +138,31 @@ shell_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# The user install's layout, shared by install_user and warn_user_install.
+user_layout() {
+    bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
+    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+    app_dir="$data_dir/applications"
+    bin_file="$bin_dir/snag"
+    app_file="$app_dir/snag.desktop"
+    icon_file="$data_dir/icons/hicolor/scalable/apps/snag.svg"
+    ext_root="$data_dir/gnome-shell/extensions"
+}
+
 # A user install shadows the package: ~/.local/bin comes before /usr/bin in PATH, and
 # user launchers, icons and GNOME Shell extensions take precedence over system ones.
 warn_user_install() {
-    _data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+    user_layout
     _found=""
-    for _user_file in \
-        "${XDG_BIN_HOME:-$HOME/.local/bin}/snag" \
-        "$_data_dir/applications/snag.desktop" \
-        "$_data_dir/icons/hicolor/scalable/apps/snag.svg" \
-        "$_data_dir/gnome-shell/extensions/$EXT_UUID"
-    do
-        if [ -e "$_user_file" ] || [ -L "$_user_file" ]; then
+    # install_file never installs over a directory, so one at these paths is not Snag's.
+    for _user_file in "$bin_file" "$app_file" "$icon_file"; do
+        if [ -f "$_user_file" ] || [ -L "$_user_file" ]; then
             _found="$_found $(shell_quote "$_user_file")"
         fi
     done
+    if [ -d "$ext_root/$EXT_UUID" ]; then
+        _found="$_found $(shell_quote "$ext_root/$EXT_UUID")"
+    fi
     [ -n "$_found" ] || return 0
     printf 'An earlier user install of Snag runs instead of the APT package. Remove it with:\n' >&2
     printf '  rm -rf%s\n' "$_found" >&2
@@ -241,18 +251,13 @@ install_user() {
     [ -f "$ext_src_dir/metadata.json" ] && [ -f "$ext_src_dir/extension.js" ] \
         || die "release archive is missing GNOME Shell extension files"
 
-    bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
-    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
-    app_dir="$data_dir/applications"
-    icon_dir="$data_dir/icons/hicolor/scalable/apps"
-    ext_dir="$data_dir/gnome-shell/extensions/$ext_uuid"
-
-    install_file 755 "$src_dir/snag" "$bin_dir/snag"
-    install_file 644 "$src_dir/snag.desktop" "$app_dir/snag.desktop"
-    install_file 644 "$src_dir/snag.svg" "$icon_dir/snag.svg"
+    user_layout
+    install_file 755 "$src_dir/snag" "$bin_file"
+    install_file 644 "$src_dir/snag.desktop" "$app_file"
+    install_file 644 "$src_dir/snag.svg" "$icon_file"
     for ext_file in "$ext_src_dir"/*; do
         [ -f "$ext_file" ] || continue
-        install_file 644 "$ext_file" "$ext_dir/${ext_file##*/}"
+        install_file 644 "$ext_file" "$ext_root/$ext_uuid/${ext_file##*/}"
     done
 
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -262,7 +267,7 @@ install_user() {
         gtk-update-icon-cache -q -t -f "$data_dir/icons/hicolor" >/dev/null 2>&1 || true
     fi
 
-    printf 'Installed Snag %s to %s/snag\n' "$tag" "$bin_dir"
+    printf 'Installed Snag %s to %s\n' "$tag" "$bin_file"
     case ":${PATH:-}:" in
         *":$bin_dir:"*) ;;
         *)

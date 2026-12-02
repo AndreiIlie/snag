@@ -199,3 +199,31 @@ fn update_replaces_a_user_install_with_the_latest_release() {
             .is_file()
     );
 }
+
+#[test]
+fn update_refuses_a_binary_not_named_snag() {
+    use std::{env, fs, os::unix::fs::symlink};
+    let dir =
+        TestDir(env::temp_dir().join(format!("snag-update-name-test-{}", std::process::id())));
+    let [renamed, opt, linked] = ["renamed", "opt", "linked"].map(|name| dir.0.join(name));
+    for path in [&renamed, &opt, &linked] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::copy(env!("CARGO_BIN_EXE_snag"), renamed.join("snag-portable")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_snag"), opt.join("snag-0.1.0")).unwrap();
+    symlink(opt.join("snag-0.1.0"), linked.join("snag")).unwrap();
+    for (run, folder) in [
+        (renamed.join("snag-portable"), &renamed),
+        (linked.join("snag"), &opt),
+    ] {
+        let result = Command::new(&run)
+            .arg("update")
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("named snag"), "{stderr}");
+        assert!(!folder.join("snag").exists());
+    }
+}

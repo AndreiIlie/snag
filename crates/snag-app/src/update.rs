@@ -5,6 +5,7 @@
 use std::{
     env,
     error::Error,
+    ffi::OsStr,
     io::{self, Write},
     path::Path,
     process::Command,
@@ -24,6 +25,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             exe.display()
         )?;
         return Ok(());
+    }
+    // The installer writes `<folder>/snag`, which replaces this binary only when
+    // it has that name. A symlink to it already resolved to its target here.
+    if exe.file_name() != Some(OsStr::new("snag")) {
+        return Err(format!(
+            "update only replaces an executable named snag, and this one is {}",
+            exe.display()
+        )
+        .into());
     }
     let status = installer(&exe).status()?;
     if status.success() {
