@@ -227,9 +227,9 @@ mod tests {
             }],
             layout.slices.into_iter().map(|(_, rect)| rect).collect(),
         );
-        overlay.pointer_moved(Point { x: 1100., y: 200. });
-        assert_eq!(overlay.cursor(), snag_core::overlay::Cursor::Crosshair);
-        overlay.pointer_moved(Point { x: 850., y: 200. });
+        overlay.pointer_moved_at(0, Point { x: 1100., y: 200. });
+        assert_eq!(overlay.cursor_at(0), snag_core::overlay::Cursor::Crosshair);
+        overlay.pointer_moved_at(0, Point { x: 850., y: 200. });
         overlay.press();
         overlay.release();
         assert_eq!(overlay.crop(), Some(frame));

@@ -659,14 +659,14 @@ mod tests {
             vec![pane],
             vec![],
         );
-        overlay.pointer_moved(at(91, 93));
+        overlay.pointer_moved_at(0, at(91, 93));
         assert!(overlay.hover.is_none());
-        overlay.pointer_moved(at(90, 90));
-        assert_eq!(overlay.cursor(), Cursor::Arrow);
+        overlay.pointer_moved_at(0, at(90, 90));
+        assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
         let [l, t, r, b] = overlay
             .hover
             .unwrap()
-            .button_edges(0, overlay.view())
+            .button_edges(0, overlay.view_at(0))
             .unwrap();
         assert_eq!(((l + r) / 2, (t + b) / 2), (90, 90));
         assert!(!pane.intersects(rect(l as u32, t as u32, r as u32, b as u32)));
@@ -772,8 +772,8 @@ mod tests {
                 )],
                 vec![],
             );
-            overlay.pointer_moved(at(target, 50));
-            assert_eq!(overlay.cursor(), Cursor::Arrow);
+            overlay.pointer_moved_at(0, at(target, 50));
+            assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
             overlay.press();
             assert_eq!(overlay.release().1, Some(Action::Copy));
             assert_eq!(overlay.crop(), Some(frame.rect));
@@ -794,26 +794,26 @@ mod tests {
         for action in [None, Some(Action::Save), Some(Action::Copy)] {
             let mut overlay = canvas().with_accept_on_select(action);
             overlay.set_windows(vec![back, front], vec![]);
-            assert!(overlay.pointer_moved(at(13, 70)));
+            assert!(overlay.pointer_moved_at(0, at(13, 70)));
             let hover = overlay.hover.unwrap();
             assert_eq!(hover.rect, clipped);
             for point in [at(30, 75), at(55, 80)] {
-                assert!(!overlay.pointer_moved(point));
+                assert!(!overlay.pointer_moved_at(0, point));
                 assert_eq!(overlay.hover, Some(hover));
             }
-            assert_eq!(overlay.cursor(), Cursor::Arrow);
+            assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
             overlay.press();
-            assert!(overlay.pointer_moved(at(130, 80)));
+            assert!(overlay.pointer_moved_at(0, at(130, 80)));
             assert_eq!(overlay.hover.unwrap().rect, front.rect);
             assert_eq!(overlay.release().1, None);
             assert_eq!(overlay.crop(), None);
 
-            overlay.pointer_moved(at(55, 80));
+            overlay.pointer_moved_at(0, at(55, 80));
             overlay.press();
             assert_eq!(overlay.release(), (true, action));
             assert_eq!(overlay.crop(), Some(clipped));
             assert!(overlay.hover.is_none());
-            assert_eq!(overlay.toolbar().is_some(), action.is_none());
+            assert_eq!(overlay.toolbar_at(0).is_some(), action.is_none());
 
             let pixels = (0..240)
                 .flat_map(|y| {
@@ -854,17 +854,17 @@ mod tests {
         };
         let mut overlay = canvas();
         overlay.set_windows(vec![top, other, back], vec![]);
-        overlay.pointer_moved(at(115, 80));
+        overlay.pointer_moved_at(0, at(115, 80));
         assert_eq!(overlay.hover.unwrap().rect, top.rect);
-        assert!(overlay.pointer_left());
-        assert!(!overlay.pointer_left());
+        assert!(overlay.pointer_left_at(0));
+        assert!(!overlay.pointer_left_at(0));
         overlay.release();
-        overlay.pointer_moved(at(10, 20));
+        overlay.pointer_moved_at(0, at(10, 20));
         assert_eq!(overlay.hover.unwrap().rect, back.rect);
-        overlay.pointer_moved(at(90, 110));
+        overlay.pointer_moved_at(0, at(90, 110));
         assert!(overlay.hover.is_none());
         overlay.press();
-        overlay.pointer_moved(at(200, 150));
+        overlay.pointer_moved_at(0, at(200, 150));
         overlay.release();
         assert_eq!(overlay.crop(), Some(rect(90, 110, 200, 150)));
     }
@@ -881,21 +881,21 @@ mod tests {
         };
         let mut overlay = canvas();
         overlay.set_windows(vec![back, front], vec![]);
-        overlay.pointer_moved(at(20, 20));
+        overlay.pointer_moved_at(0, at(20, 20));
         overlay.press();
-        overlay.pointer_moved(at(90, 90));
+        overlay.pointer_moved_at(0, at(90, 90));
         overlay.release();
         assert_eq!(overlay.crop(), Some(rect(20, 20, 90, 90)));
 
         let mut overlay = canvas();
         overlay.set_windows(vec![back, front], vec![]);
-        overlay.pointer_moved(at(20, 20));
+        overlay.pointer_moved_at(0, at(20, 20));
         // The back window's center is exposed. Its button ends before the front frame.
-        overlay.pointer_moved(at(101, 90));
+        overlay.pointer_moved_at(0, at(101, 90));
         assert_eq!(overlay.hover.unwrap().rect, front.rect);
-        assert_eq!(overlay.cursor(), Cursor::Crosshair);
-        overlay.pointer_moved(at(90, 90));
-        assert_eq!(overlay.cursor(), Cursor::Arrow);
+        assert_eq!(overlay.cursor_at(0), Cursor::Crosshair);
+        overlay.pointer_moved_at(0, at(90, 90));
+        assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
         overlay.press();
         overlay.release();
         assert_eq!(overlay.crop(), Some(back.rect));
@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn resting_toolbar_keeps_its_click_and_leaves_an_exposed_snap_button() {
         let mut overlay = canvas();
-        let (_, control) = overlay.toolbar().unwrap().buttons().next().unwrap();
+        let (_, control) = overlay.toolbar_at(0).unwrap().buttons().next().unwrap();
         let middle = center(control);
         let (x, y) = (middle.x as u32, middle.y as u32);
         let frame = WindowFrame {
@@ -912,12 +912,12 @@ mod tests {
             stack: 0.into(),
         };
         overlay.set_windows(vec![frame], vec![]);
-        overlay.pointer_moved(at(x - 68, y));
+        overlay.pointer_moved_at(0, at(x - 68, y));
         let hover = overlay.hover.unwrap();
-        let [l, t, r, b] = hover.button_edges(0, overlay.view()).unwrap();
+        let [l, t, r, b] = hover.button_edges(0, overlay.view_at(0)).unwrap();
         let target = at(((l + r) / 2) as u32, ((t + b) / 2) as u32);
         assert!(!control.contains(target));
-        assert!(!overlay.pointer_moved(target));
+        assert!(!overlay.pointer_moved_at(0, target));
         overlay.press();
         overlay.lose_focus(0);
         overlay.release();
@@ -928,7 +928,7 @@ mod tests {
 
         let mut overlay = canvas();
         overlay.set_windows(vec![frame], vec![]);
-        overlay.pointer_moved(middle.into());
+        overlay.pointer_moved_at(0, middle.into());
         overlay.press();
         assert_eq!(overlay.release().1, Some(Action::Copy));
         assert_eq!(overlay.crop(), Some(rect(0, 0, 240, 240)));
@@ -973,14 +973,14 @@ mod tests {
             ScaleFactor::ONE,
             false,
         );
-        overlay.pointer_moved(at(65, 65));
+        overlay.pointer_moved_at(0, at(65, 65));
         assert!(overlay.hover.is_none());
-        overlay.pointer_moved(at(45, 10));
+        overlay.pointer_moved_at(0, at(45, 10));
         assert!(overlay.hover.is_none());
-        overlay.pointer_moved(at(90, 60));
+        overlay.pointer_moved_at(0, at(90, 60));
         let hover = overlay.hover.unwrap();
         assert_eq!(hover.rect, frame.rect);
-        assert!(!overlay.pointer_moved(at(100, 70)));
+        assert!(!overlay.pointer_moved_at(0, at(100, 70)));
         overlay.press();
         assert_eq!(overlay.release().1, Some(Action::Copy));
         assert_eq!(overlay.crop(), Some(frame.rect));

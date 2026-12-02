@@ -7,7 +7,7 @@ use crate::{
     history::History,
     image::RgbaImage,
     overlay::{Key, Overlay},
-    render::{Backdrop, render_overlay},
+    render::{Backdrop, render_overlay_for},
     toolbar::{Action, Button},
     view::View,
 };
@@ -88,17 +88,17 @@ fn hits_follow_the_visible_shape() {
 }
 
 fn press(overlay: &mut Overlay, x: i64, y: i64) {
-    overlay.pointer_moved(p(x, y).into());
+    overlay.pointer_moved_at(0, p(x, y).into());
     overlay.press();
 }
 fn drag(overlay: &mut Overlay, a: PixelPoint, b: PixelPoint) {
     press(overlay, a.x, a.y);
-    overlay.pointer_moved(b.into());
+    overlay.pointer_moved_at(0, b.into());
     overlay.release();
 }
 fn button(overlay: &mut Overlay, button: Button) {
     let (_, r) = overlay
-        .toolbar()
+        .toolbar_at(0)
         .unwrap()
         .buttons()
         .find(|(b, _)| *b == button)
@@ -229,8 +229,8 @@ fn fitted_frame_scales_and_positions_stroked_and_filled_tools() {
         let mut o = canvas();
         o.key(Key::Tool(tool));
         drag(&mut o, p(120, 100), p(200, 180));
-        o.set_view(fitted, ScaleFactor::ONE);
-        render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+        o.set_view_at(0, fitted, ScaleFactor::ONE);
+        render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
         let pixels = frame.as_chunks::<4>().0;
         assert_eq!(pixels[y * 240 + x], expected, "{tool:?}");
         assert_eq!(
@@ -271,15 +271,15 @@ fn capture_space_mosaics_survive_fit_cropping_and_mid_drag_copy() {
     drag(&mut o, p(4, 23), p(108, 76));
     o.key(Key::Tool(Tool::Pixelate));
     press(&mut o, 20, 35);
-    o.pointer_moved(p(80, 60).into());
+    o.pointer_moved_at(0, p(80, 60).into());
     let mut frame = vec![0; 120 * 100 * 4];
-    render_overlay(&mut Backdrop::new(&image), &o, &mut frame).unwrap();
+    render_overlay_for(&mut Backdrop::new(&image), &o, 0, &mut frame).unwrap();
     let i = (46 * 120 + 46) * 4;
     assert_eq!(&frame[i..i + 4], &[85, 85, 85, 255]);
     assert_eq!(o.key(Key::Copy).1, Some(Action::Copy));
     o.key(Key::Tool(Tool::Pixelate));
     press(&mut o, 46, 46);
-    o.pointer_moved(p(50, 50).into());
+    o.pointer_moved_at(0, p(50, 50).into());
     assert_eq!(o.key(Key::Save).1, Some(Action::Save));
     assert_eq!(o.layers().next().unwrap().ends().0, p(72, 57));
     let crop = PixelRect::new(77, 69, 92, 79);
@@ -307,14 +307,14 @@ fn marker_and_dim_stay_in_preview_and_tools_clip_to_the_capture() {
     o.release();
     let mut frame = vec![0; 200 * 180 * 4];
     let mut backdrop = Backdrop::new(&image);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     let px = |x: usize, y: usize| &frame[(y * 200 + x) * 4..(y * 200 + x + 1) * 4];
     assert_eq!(px(70, 30), [0, 0, 0, 255]);
     assert_eq!(px(70, 50), [127, 0, 0, 255]);
     assert_eq!(px(67, 70), [60, 155, 255, 255]);
     assert_eq!(px(70, 70), [255, 0, 0, 255]);
     let mut again = vec![0; frame.len()];
-    render_overlay(&mut backdrop, &o, &mut again).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut again).unwrap();
     assert_eq!(frame, again);
     let crop = o.crop();
     let out = decode_png(&encode_annotated_png(&image, &o.into_document(), crop).unwrap()).unwrap();
@@ -370,17 +370,17 @@ fn deleting_a_counter_renumbers_later_digits_and_undo_restores_them() {
         o.release();
     }
     o.key(Key::Tool(Tool::Counter));
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     let second = (80 * 480 + 160) * 4;
     // The middle bar is present in digit 2 and absent in digit 1.
     assert_eq!(&frame[second..second + 4], &[255; 4]);
     press(&mut o, 80, 80);
     o.release();
     o.key(Key::Delete);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_eq!(&frame[second..second + 4], &[255, 0, 0, 255]);
     o.key(Key::Undo);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_eq!(&frame[second..second + 4], &[255; 4]);
 }
 
@@ -390,24 +390,24 @@ fn the_identity_preview_and_export_share_layer_colours_after_edits() {
     o.key(Key::Tool(Tool::Highlighter));
     press(&mut o, 100, 100);
     for point in [p(200, 200), p(100, 200), p(200, 100)] {
-        o.pointer_moved(point.into());
+        o.pointer_moved_at(0, point.into());
     }
     o.release();
     let image = RgbaImage::new(480, 480, [10, 20, 30, 255].repeat(480 * 480)).unwrap();
     let mut backdrop = Backdrop::new(&image);
     let mut frame = vec![0; 480 * 480 * 4];
     let i = (150 * 480 + 150) * 4;
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_eq!(&frame[i..i + 4], &[108, 12, 18, 255]);
     o.key(Key::Tool(Tool::Pixelate));
     drag(&mut o, p(100, 125), p(202, 187));
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     let before = frame.clone();
     o.key(Key::Undo);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_ne!(before, frame);
     o.key(Key::Redo);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_eq!(before, frame);
     let crop = PixelRect::new(112, 112, 214, 208).unwrap();
     let result =

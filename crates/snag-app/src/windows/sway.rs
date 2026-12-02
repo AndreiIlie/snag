@@ -367,9 +367,9 @@ mod tests {
         crate::windows::WindowSnapshot::from_native(frames, transform)
             .install(&mut overlay, vec![]);
         let at = |x| Point { x, y: 60. };
-        assert!(!overlay.pointer_moved(at(825.)));
-        assert!(overlay.pointer_moved(at(90.)));
-        assert!(!overlay.pointer_moved(at(130.)));
+        assert!(!overlay.pointer_moved_at(0, at(825.)));
+        assert!(overlay.pointer_moved_at(0, at(90.)));
+        assert!(!overlay.pointer_moved_at(0, at(130.)));
         overlay.press();
         overlay.release();
         assert_eq!(overlay.crop(), PixelRect::new(80, 20, 180, 100));
@@ -493,11 +493,11 @@ mod tests {
             x: x.into(),
             y: y.into(),
         };
-        let highlighted = overlay.pointer_moved(at(x, y));
+        let highlighted = overlay.pointer_moved_at(0, at(x, y));
         assert_eq!(highlighted, !drag);
         overlay.press();
         if drag {
-            overlay.pointer_moved(at(x + 20, y + 20));
+            overlay.pointer_moved_at(0, at(x + 20, y + 20));
         }
         overlay.release();
         overlay.crop()

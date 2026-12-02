@@ -297,10 +297,10 @@ mod tests {
             vec![],
         );
         let at = |x| Point { x, y: 200. };
-        assert!(!overlay.pointer_moved(at(375.)));
-        assert!(!overlay.pointer_moved(at(425.)));
-        assert!(overlay.pointer_moved(at(200.)));
-        assert!(overlay.pointer_moved(at(600.)));
+        assert!(!overlay.pointer_moved_at(0, at(375.)));
+        assert!(!overlay.pointer_moved_at(0, at(425.)));
+        assert!(overlay.pointer_moved_at(0, at(200.)));
+        assert!(overlay.pointer_moved_at(0, at(600.)));
         overlay.press();
         overlay.release();
         assert_eq!(overlay.crop(), PixelRect::new(500, 100, 700, 300));
