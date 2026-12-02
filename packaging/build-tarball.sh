@@ -54,9 +54,8 @@ else
     out=$target/release-tarballs
 fi
 
-host_arch=$(snag_host_arch)
 if [ -z "$arch" ]; then
-    arch=$host_arch
+    arch=$(snag_host_arch)
 else
     case "$arch" in
         x86_64|aarch64) ;;
@@ -67,6 +66,7 @@ else
     esac
 fi
 
+target_triple=$(snag_target_triple "$arch")
 version=$(snag_workspace_version)
 : "${SOURCE_DATE_EPOCH:=$(git log -1 --format=%ct)}"
 export SOURCE_DATE_EPOCH
@@ -77,6 +77,7 @@ if [ -n "$binary" ]; then
         exit 1
     fi
 else
+    host_arch=$(snag_host_arch)
     if [ "$arch" != "$host_arch" ]; then
         printf 'Cannot build %s binary natively on %s host; pass --binary for a prebuilt executable\n' \
             "$arch" "$host_arch" >&2
@@ -98,7 +99,7 @@ install -Dm644 "$root/packaging/snag.desktop" "$stage/snag.desktop"
 install -Dm644 "$root/packaging/snag.svg" "$stage/snag.svg"
 snag_stage_gnome_extension "$root" "$stage/gnome-shell"
 install -Dm644 "$root/LICENSE" "$stage/LICENSE"
-snag_write_copyright "$root" "$work" "$stage/THIRD_PARTY_NOTICES"
+snag_write_copyright "$root" "$work" "$stage/THIRD_PARTY_NOTICES" "$target_triple"
 
 tarball="${name}.tar.gz"
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \

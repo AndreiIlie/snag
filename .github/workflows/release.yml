@@ -54,9 +54,13 @@ jobs:
           fi
 
       - name: Build Debian package and release tarball
+        env:
+          TARGET_ARCH: ${{ matrix.target_arch }}
         run: |
+          . ./packaging/common.sh
           deb=$(packaging/build-deb.sh)
-          tarball=$(packaging/build-tarball.sh)
+          bin=$(snag_release_binary_path "${CARGO_TARGET_DIR:-target}")
+          tarball=$(packaging/build-tarball.sh --binary "$bin" --arch "$TARGET_ARCH")
           mkdir -p dist
           cp "$deb" "$tarball" dist/
 
@@ -80,9 +84,17 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Generate SHA256SUMS
+      - name: Normalize asset filenames and generate SHA256SUMS
         run: |
           cd release-assets
+          # GitHub Releases replaces '~' and '+' in uploaded asset filenames with '.'.
+          # Normalize before checksumming so SHA256SUMS matches downloaded release assets.
+          for file in *.tar.gz *.deb; do
+            safe=$(printf '%s' "$file" | tr '~+' '..')
+            if [ "$file" != "$safe" ]; then
+              mv -- "$file" "$safe"
+            fi
+          done
           LC_ALL=C sha256sum -- *.tar.gz *.deb > SHA256SUMS
           cat SHA256SUMS
 
@@ -109,6 +121,10 @@ jobs:
     permissions:
       contents: write
       pages: write
+    concurrency:
+      group: gh-pages
+      cancel-in-progress: false
+      queue: max
 
     steps:
       - name: Checkout repository
@@ -135,47 +151,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           worktree="${RUNNER_TEMP}/gh-pages-repo"
-          pushed=0
-          branch_existed=0
-          for attempt in 1 2 3 4 5; do
+          cleanup() {
             git worktree remove --force "$worktree" >/dev/null 2>&1 || true
             rm -rf -- "$worktree"
-            if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-              branch_existed=1
-              git fetch --depth=1 origin gh-pages
-              git worktree add --force -B gh-pages "$worktree" FETCH_HEAD
-            else
-              branch_existed=0
-              git worktree add --force --detach "$worktree" HEAD
-              git -C "$worktree" checkout --orphan gh-pages
-              git -C "$worktree" rm -rf --quiet .
-            fi
+          }
+          trap cleanup 0
 
-            packaging/build-apt-repo.sh --repo-dir "$worktree" release-assets/*.deb
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            branch_existed=1
+            git fetch --depth=1 origin gh-pages
+            git worktree add --force -B gh-pages "$worktree" FETCH_HEAD
+          else
+            branch_existed=0
+            git worktree add --force --detach "$worktree" HEAD
+            git -C "$worktree" checkout --orphan gh-pages
+            git -C "$worktree" rm -rf --quiet .
+          fi
 
-            git -C "$worktree" config user.name "github-actions[bot]"
-            git -C "$worktree" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$worktree" add -A
-            if git -C "$worktree" diff --cached --quiet; then
-              printf 'APT repository already up to date.\n'
-              pushed=1
-              break
-            fi
+          packaging/build-apt-repo.sh --repo-dir "$worktree" release-assets/*.deb
 
+          git -C "$worktree" config user.name "github-actions[bot]"
+          git -C "$worktree" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$worktree" add -A
+          if git -C "$worktree" diff --cached --quiet; then
+            printf 'APT repository already up to date.\n'
+          else
             git -C "$worktree" commit -m "Update APT repository for ${GITHUB_REF_NAME}"
-            if git -C "$worktree" push origin HEAD:refs/heads/gh-pages; then
-              pushed=1
-              break
-            fi
-            printf 'Push attempt %s rejected; retrying from latest gh-pages...\n' "$attempt" >&2
-            sleep $((attempt * 2))
-          done
-
-          git worktree remove --force "$worktree" >/dev/null 2>&1 || true
-          rm -rf -- "$worktree"
-          if [ "$pushed" -ne 1 ]; then
-            printf 'Failed to push gh-pages after 5 attempts\n' >&2
-            exit 1
+            git -C "$worktree" push origin HEAD:refs/heads/gh-pages
           fi
 
           # Pushes authenticated with GITHUB_TOKEN do not automatically trigger

@@ -3,7 +3,6 @@
 set -eu
 
 REPO_URL="https://github.com/AndreiIlie/snag"
-EXT_UUID="snag-window-bounds@andreiilie.github.io"
 
 die() {
     printf 'snag install: %s\n' "$1" >&2
@@ -129,8 +128,10 @@ main() {
     downloader=$(choose_downloader)
     tag=$(resolve_latest_tag "$downloader")
     version=${tag#v}
+    # Match GitHub Releases asset normalization for '+' and '~' in version strings.
+    asset_version=$(printf '%s' "$version" | tr '~+' '..')
 
-    tarball="snag-${version}-linux-${arch}.tar.gz"
+    tarball="snag-${asset_version}-linux-${arch}.tar.gz"
     release_base="${REPO_URL}/releases/download/${tag}"
 
     TMP_DIR=""
@@ -154,10 +155,19 @@ main() {
     tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR/extract"
 
     src_dir="$TMP_DIR/extract/snag-${version}-linux-${arch}"
-    ext_src_dir="$src_dir/gnome-shell/$EXT_UUID"
     [ -f "$src_dir/snag" ] || die "release archive is missing snag binary"
     [ -f "$src_dir/snag.desktop" ] || die "release archive is missing snag.desktop"
     [ -f "$src_dir/snag.svg" ] || die "release archive is missing snag.svg"
+
+    ext_src_dir=""
+    ext_count=0
+    for ext_candidate in "$src_dir/gnome-shell"/*; do
+        [ -d "$ext_candidate" ] || continue
+        ext_src_dir=$ext_candidate
+        ext_count=$((ext_count + 1))
+    done
+    [ "$ext_count" -eq 1 ] || die "release archive must contain exactly one GNOME Shell extension directory"
+    ext_uuid=${ext_src_dir##*/}
     [ -f "$ext_src_dir/metadata.json" ] && [ -f "$ext_src_dir/extension.js" ] \
         || die "release archive is missing GNOME Shell extension files"
 
@@ -165,7 +175,7 @@ main() {
     data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
     app_dir="$data_dir/applications"
     icon_dir="$data_dir/icons/hicolor/scalable/apps"
-    ext_dir="$data_dir/gnome-shell/extensions/$EXT_UUID"
+    ext_dir="$data_dir/gnome-shell/extensions/$ext_uuid"
 
     install_file 755 "$src_dir/snag" "$bin_dir/snag"
     install_file 644 "$src_dir/snag.desktop" "$app_dir/snag.desktop"
@@ -190,7 +200,7 @@ main() {
             ;;
     esac
     printf 'GNOME Wayland users: sign out and back in if needed, then enable the extension:\n'
-    printf '  gnome-extensions enable %s\n' "$EXT_UUID"
+    printf '  gnome-extensions enable %s\n' "$ext_uuid"
 }
 
 main "$@"

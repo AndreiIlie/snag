@@ -2,6 +2,7 @@
 # Shared packaging helpers for Debian package and release tarball scripts.
 
 SNAG_GNOME_EXT_UUID="snag-window-bounds@andreiilie.github.io"
+SNAG_GNOME_EXT_FILES="extension.js metadata.json popupShortcuts.js"
 
 snag_host_triple() {
     rustc -vV | sed -n 's/^host: //p'
@@ -13,6 +14,17 @@ snag_host_arch() {
         aarch64|arm64) printf 'aarch64\n' ;;
         *)
             printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2
+            return 1
+            ;;
+    esac
+}
+
+snag_target_triple() {
+    case "$1" in
+        x86_64) printf 'x86_64-unknown-linux-gnu\n' ;;
+        aarch64) printf 'aarch64-unknown-linux-gnu\n' ;;
+        *)
+            printf 'Unsupported architecture: %s (expected x86_64 or aarch64)\n' "$1" >&2
             return 1
             ;;
     esac
@@ -30,10 +42,15 @@ snag_workspace_version() {
 }
 
 snag_deb_version() {
-    _raw=$1
-    _no_build=${_raw%%+*}
-    # Map SemVer pre-release hyphens to Debian '~' so pre-releases sort below the final release.
-    printf '%s\n' "$_no_build" | sed 's/-/~/g'
+    # Map SemVer hyphens to Debian '~' while preserving '+build' metadata so
+    # pre-releases sort below the final release and build-tagged releases stay distinct.
+    printf '%s\n' "$1" | sed 's/-/~/g'
+}
+
+snag_release_binary_path() {
+    _target=$1
+    _host=$(snag_host_triple)
+    printf '%s\n' "$_target/$_host/release/snag"
 }
 
 snag_build_release_binary() {
@@ -50,7 +67,7 @@ snag_build_release_binary() {
     done
     export CARGO_ENCODED_RUSTFLAGS
     cargo build --locked --release --target "$_host" --target-dir "$_target" -p snag-app >&2
-    printf '%s\n' "$_target/$_host/release/snag"
+    snag_release_binary_path "$_target"
 }
 
 snag_stage_gnome_extension() {
@@ -58,28 +75,25 @@ snag_stage_gnome_extension() {
     _dest_parent=$2
     _ext_src="$_root/packaging/gnome-shell/$SNAG_GNOME_EXT_UUID"
     _ext_dst="$_dest_parent/$SNAG_GNOME_EXT_UUID"
-    _found=0
-    for _file in "$_ext_src"/*; do
-        [ -f "$_file" ] || continue
-        install -Dm644 "$_file" "$_ext_dst/$(basename "$_file")"
-        _found=1
+    for _file in $SNAG_GNOME_EXT_FILES; do
+        if [ ! -f "$_ext_src/$_file" ]; then
+            printf 'Required GNOME Shell extension file not found: %s\n' "$_ext_src/$_file" >&2
+            return 1
+        fi
+        install -Dm644 "$_ext_src/$_file" "$_ext_dst/$_file"
     done
-    if [ "$_found" -eq 0 ]; then
-        printf 'No GNOME Shell extension files found in %s\n' "$_ext_src" >&2
-        return 1
-    fi
 }
 
 snag_write_copyright() {
     _root=$1
     _work=$2
     _dest=$3
-    _host=$(snag_host_triple)
+    _target_triple=${4:-$(snag_host_triple)}
     _sysroot=$(rustc --print sysroot)
 
     # Use Cargo's resolved source paths so vendored crates and registry mirrors work.
-    cargo tree --locked --target "$_host" -p snag-app -e normal --prefix none > "$_work/tree"
-    cargo metadata --locked --format-version 1 --filter-platform "$_host" > "$_work/metadata"
+    cargo tree --locked --target "$_target_triple" -p snag-app -e normal --prefix none > "$_work/tree"
+    cargo metadata --locked --format-version 1 --filter-platform "$_target_triple" > "$_work/metadata"
     # JSON::PP is part of the Perl installation required by dpkg-dev.
     perl -MJSON::PP -e '
         use strict;

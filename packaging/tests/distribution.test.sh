@@ -39,12 +39,42 @@ assert_file_eq() {
 version=$(snag_workspace_version)
 [ -n "$version" ] || fail "could not read version from Cargo"
 
-# Verify SemVer pre-release to Debian version mapping sorts below the final release.
+# Verify SemVer pre-release and +build metadata Debian version mapping.
 rc_deb_ver=$(snag_deb_version "1.0.0-rc.1")
 assert_eq "$rc_deb_ver" "1.0.0~rc.1" "pre-release Debian version mapping"
 dpkg --validate-version "$rc_deb_ver" || fail "invalid Debian version $rc_deb_ver"
 dpkg --compare-versions "$rc_deb_ver" lt "1.0.0" || fail "pre-release must sort below 1.0.0"
+
+build1_ver=$(snag_deb_version "0.1.0+build.1")
+build2_ver=$(snag_deb_version "0.1.0+build.2")
+assert_eq "$build1_ver" "0.1.0+build.1" "build metadata preserved"
+dpkg --validate-version "$build1_ver" || fail "invalid Debian version $build1_ver"
+dpkg --compare-versions "0.1.0" lt "$build1_ver" || fail "0.1.0 must sort below 0.1.0+build.1"
+dpkg --compare-versions "$build1_ver" lt "$build2_ver" || fail "0.1.0+build.1 must sort below 0.1.0+build.2"
+
+rc_build_ver=$(snag_deb_version "1.0.0-rc.1+build.1")
+assert_eq "$rc_build_ver" "1.0.0~rc.1+build.1" "pre-release + build metadata mapping"
+dpkg --compare-versions "$rc_build_ver" lt "1.0.0" || fail "1.0.0~rc.1+build.1 must sort below 1.0.0"
 assert_eq "$(snag_deb_version "0.1.0")" "0.1.0" "stable Debian version mapping"
+
+# Verify snag_stage_gnome_extension uses curated inventory: ignores stray files and fails if required file missing.
+fake_root="$work/fake-root"
+uuid="$SNAG_GNOME_EXT_UUID"
+mkdir -p "$fake_root/packaging/gnome-shell/$uuid"
+for f in $SNAG_GNOME_EXT_FILES; do
+    cp "$root/packaging/gnome-shell/$uuid/$f" "$fake_root/packaging/gnome-shell/$uuid/$f"
+done
+printf 'stray backup\n' > "$fake_root/packaging/gnome-shell/$uuid/extension.js.bak"
+stage_ok="$work/stage-ext-ok"
+snag_stage_gnome_extension "$fake_root" "$stage_ok"
+[ ! -e "$stage_ok/$uuid/extension.js.bak" ] || fail "snag_stage_gnome_extension must not bundle stray files"
+for f in $SNAG_GNOME_EXT_FILES; do
+    [ -f "$stage_ok/$uuid/$f" ] || fail "snag_stage_gnome_extension omitted required file $f"
+done
+rm -f "$fake_root/packaging/gnome-shell/$uuid/popupShortcuts.js"
+if snag_stage_gnome_extension "$fake_root" "$work/stage-ext-bad" >/dev/null 2>&1; then
+    fail "snag_stage_gnome_extension should fail when popupShortcuts.js is missing"
+fi
 
 # 1. Shell syntax and workflow YAML validation.
 for script in \
@@ -68,14 +98,20 @@ jobs = doc["jobs"]
 assert set(jobs.keys()) == {"build", "release", "apt-repo"}
 runners = {entry["runner"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
 assert runners == {"ubuntu-22.04", "ubuntu-22.04-arm"}
+assert any("build-tarball.sh --binary" in step.get("run", "") for step in jobs["build"]["steps"])
+assert any("tr '~+' '..'" in step.get("run", "") for step in jobs["release"]["steps"])
 apt_job = jobs["apt-repo"]
-assert "concurrency" not in apt_job
+assert apt_job["concurrency"] == {
+    "group": "gh-pages",
+    "cancel-in-progress": False,
+    "queue": "max",
+}
 assert apt_job["permissions"]["pages"] == "write"
 assert any("pages/builds" in step.get("run", "") for step in apt_job["steps"])
 PY
-printf 'ok: shell syntax, version mapping, and release workflow YAML\n'
+printf 'ok: shell syntax, version mapping, extension inventory, and release workflow YAML\n'
 
-# 2. Reproducible tarball build, permissions, third-party notices, and arch mismatch guard.
+# 2. Reproducible tarball build, permissions, third-party notices, cross-host prebuilt, and arch guard.
 dummy_bin="$work/snag-dummy"
 cat > "$dummy_bin" <<'EOF'
 #!/bin/sh
@@ -87,7 +123,21 @@ tb1=$(SOURCE_DATE_EPOCH=1700000000 sh "$root/packaging/build-tarball.sh" \
     --binary "$dummy_bin" --arch x86_64 --out-dir "$work/tb1")
 tb2=$(SOURCE_DATE_EPOCH=1700000000 sh "$root/packaging/build-tarball.sh" \
     --binary "$dummy_bin" --arch x86_64 --out-dir "$work/tb2")
-tb_arm=$(SOURCE_DATE_EPOCH=1700000000 sh "$root/packaging/build-tarball.sh" \
+
+# Prebuilt --binary with explicit --arch must work even on a non-x86_64/aarch64 host.
+other_host_bin="$work/other-host-bin"
+mkdir -p "$other_host_bin"
+cat > "$other_host_bin/uname" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-m" ]; then
+    printf 'riscv64\n'
+else
+    printf 'Linux\n'
+fi
+EOF
+chmod 755 "$other_host_bin/uname"
+tb_arm=$(PATH="$other_host_bin:$PATH" SOURCE_DATE_EPOCH=1700000000 \
+    sh "$root/packaging/build-tarball.sh" \
     --binary "$dummy_bin" --arch aarch64 --out-dir "$work/tb_arm")
 
 assert_eq "$(basename "$tb1")" "snag-${version}-linux-x86_64.tar.gz" "x86_64 tarball name"
@@ -96,7 +146,6 @@ sum1=$(sha256sum "$tb1" | awk '{print $1}')
 sum2=$(sha256sum "$tb2" | awk '{print $1}')
 assert_eq "$sum1" "$sum2" "tarball reproducibility"
 
-uuid="$SNAG_GNOME_EXT_UUID"
 expected_entries="snag-${version}-linux-x86_64/
 snag-${version}-linux-x86_64/LICENSE
 snag-${version}-linux-x86_64/THIRD_PARTY_NOTICES
@@ -111,7 +160,6 @@ snag-${version}-linux-x86_64/snag.svg"
 actual_entries=$(tar -tzf "$tb1")
 assert_eq "$actual_entries" "$expected_entries" "tarball contents"
 
-# Verify archive file permissions and ownership, plus third-party notices content.
 tar_list=$(tar -tvzf "$tb1")
 printf '%s\n' "$tar_list" | grep -q "^-rwxr-xr-x 0/0 .* snag-${version}-linux-x86_64/snag$" \
     || fail "archived snag binary must be 0755 owned by 0/0"
@@ -122,6 +170,8 @@ printf '%s\n' "$tar_list" | grep -q "^-rw-r--r-- 0/0 .* snag-${version}-linux-x8
 
 tar -xOzf "$tb1" "snag-${version}-linux-x86_64/THIRD_PARTY_NOTICES" | grep -q "tiny-skia" \
     || fail "THIRD_PARTY_NOTICES must include tiny-skia notice"
+tar -xOzf "$tb_arm" "snag-${version}-linux-aarch64/THIRD_PARTY_NOTICES" | grep -q "tiny-skia" \
+    || fail "aarch64 THIRD_PARTY_NOTICES must include tiny-skia notice"
 
 # Passing --arch different from host without --binary must fail cleanly.
 host_arch=$(snag_host_arch)
@@ -217,7 +267,7 @@ grep -q '^Version: 0\.2\.0$' "$apt_repo/dists/stable/main/binary-amd64/Packages"
 grep -q '^Version: 0\.1\.0$' "$apt_repo/dists/stable/main/binary-arm64/Packages" \
     || fail "0.1.0 missing from arm64 Packages"
 
-# Verify with real apt-get update against file:// repo using snag.gpg.
+# Verify with real apt-get update against file:// repo using snag.gpg (including repeated README install under umask 077).
 apt_sandbox="$work/apt-sandbox"
 mkdir -p \
     "$apt_sandbox/etc/apt/sources.list.d" \
@@ -227,8 +277,19 @@ mkdir -p \
     "$apt_sandbox/var/lib/dpkg"
 : > "$apt_sandbox/var/lib/dpkg/status"
 : > "$apt_sandbox/etc/apt/sources.list"
-printf 'deb [arch=amd64 signed-by=%s/snag.gpg] file://%s stable main\n' \
-    "$apt_repo" "$apt_repo" > "$apt_sandbox/etc/apt/sources.list.d/snag.list"
+
+(
+    umask 077
+    for run in 1 2; do
+        list=$(mktemp "$work/.snag-list.XXXXXXXX")
+        printf 'deb [arch=amd64 signed-by=%s/snag.gpg] file://%s stable main\n' \
+            "$apt_repo" "$apt_repo" > "$list"
+        install -m644 "$list" "$apt_sandbox/etc/apt/sources.list.d/snag.list"
+        rm -f "$list"
+    done
+)
+assert_eq "$(stat -c '%a' "$apt_sandbox/etc/apt/sources.list.d/snag.list")" "644" \
+    "APT source list mode under umask 077"
 
 apt-get \
     -o "Dir::Etc=$apt_sandbox/etc/apt" \
@@ -278,7 +339,6 @@ APT_GPG_PRIVATE_KEY="$pass_key" APT_GPG_PASSPHRASE="test-secret-pass" \
 gpgv --keyring "$apt_repo_pass/snag.gpg" "$apt_repo_pass/dists/stable/InRelease" >/dev/null 2>&1 \
     || fail "gpgv failed on passphrase-signed InRelease"
 
-# Updating the same existing repo with a wrong passphrase must fail without corrupting it.
 if APT_GPG_PRIVATE_KEY="$pass_key" APT_GPG_PASSPHRASE="wrong-pass" \
     sh "$root/packaging/build-apt-repo.sh" --repo-dir "$apt_repo_pass" "$deb_v2_amd64" \
     >/dev/null 2>&1; then
@@ -292,11 +352,16 @@ gpgv --keyring "$apt_repo_pass/snag.gpg" \
 [ ! -f "$apt_repo_pass/pool/main/s/snag/snag_0.2.0_amd64.deb" ] \
     || fail "failed update leaked v2 deb into existing pool"
 
-# Reject unrequested --key-file flag and missing APT_GPG_PRIVATE_KEY.
-if APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
-    --repo-dir "$work/apt-bad-opt" --key-file /dev/null "$deb_v1_amd64" >/dev/null 2>&1; then
-    fail "build-apt-repo.sh should reject --key-file"
-fi
+# Reject unrequested --key-file flag even when given a valid regular key file.
+valid_key_file="$work/valid-signing.key"
+printf '%s\n' "$nopass_key" > "$valid_key_file"
+key_file_err=$(
+    APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
+        --repo-dir "$work/apt-bad-opt" --key-file "$valid_key_file" "$deb_v1_amd64" 2>&1 || true
+)
+printf '%s\n' "$key_file_err" | grep -q 'Unknown argument: --key-file' \
+    || fail "expected unknown --key-file error, got: $key_file_err"
+
 if (unset APT_GPG_PRIVATE_KEY; sh "$root/packaging/build-apt-repo.sh" \
     --repo-dir "$work/apt-nokey" "$deb_v1_amd64" >/dev/null 2>&1); then
     fail "build-apt-repo.sh should fail without signing key"
@@ -367,7 +432,7 @@ sh < "$root/install.sh" >/dev/null
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v1" "installed binary execution"
 assert_file_eq "$user_home/.local/share/applications/snag.desktop" "$root/packaging/snag.desktop"
 assert_file_eq "$user_home/.local/share/icons/hicolor/scalable/apps/snag.svg" "$root/packaging/snag.svg"
-for f in extension.js metadata.json popupShortcuts.js; do
+for f in $SNAG_GNOME_EXT_FILES; do
     assert_file_eq \
         "$user_home/.local/share/gnome-shell/extensions/$uuid/$f" \
         "$root/packaging/gnome-shell/$uuid/$f"
@@ -405,6 +470,36 @@ new_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
 assert_eq "$("$user_home/.local/bin/snag-v1-hardlink")" "snag-dummy-v1" "old inode modified during upgrade"
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "upgraded binary execution"
 
+# Verify install.sh discovers extension UUID dynamically from the archive (not hardcoded).
+custom_uuid="custom-ext@example.invalid"
+custom_stage="$work/custom-ext/snag-${version}-linux-${host_arch}"
+mkdir -p "$custom_stage/gnome-shell/$custom_uuid"
+cp "$dummy_bin_v2" "$custom_stage/snag"
+cp "$root/packaging/snag.desktop" "$custom_stage/snag.desktop"
+cp "$root/packaging/snag.svg" "$custom_stage/snag.svg"
+for f in $SNAG_GNOME_EXT_FILES; do
+    cp "$root/packaging/gnome-shell/$uuid/$f" "$custom_stage/gnome-shell/$custom_uuid/$f"
+done
+custom_rel="$work/custom-release"
+mkdir -p "$custom_rel"
+tar -C "$work/custom-ext" -czf "$custom_rel/snag-${version}-linux-${host_arch}.tar.gz" \
+    "snag-${version}-linux-${host_arch}"
+(cd "$custom_rel" && sha256sum "snag-${version}-linux-${host_arch}.tar.gz" > SHA256SUMS)
+custom_home="$work/custom-home"
+mkdir -p "$custom_home"
+custom_out=$(
+    HOME="$custom_home" \
+    TMPDIR="$user_tmp" \
+    FAKE_RELEASE_DIR="$custom_rel" \
+    FAKE_RELEASE_VERSION="$version" \
+    PATH="$stub_bin:$PATH" \
+    sh < "$root/install.sh"
+)
+[ -f "$custom_home/.local/share/gnome-shell/extensions/$custom_uuid/extension.js" ] \
+    || fail "install.sh did not discover extension UUID from archive"
+printf '%s\n' "$custom_out" | grep -q "gnome-extensions enable $custom_uuid" \
+    || fail "install.sh enable hint did not use discovered extension UUID"
+
 # Existing directory at destination path must fail cleanly without dropping temp files inside it.
 dir_home="$work/dir-dest-home"
 mkdir -p "$dir_home/.local/bin/snag"
@@ -440,7 +535,7 @@ assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "binary preserved af
 (cd "$release_dir" && sha256sum "$(basename "$tb_v2")" > SHA256SUMS)
 wget_bin="$work/wget-bin"
 mkdir -p "$wget_bin"
-for tool in sh awk basename chmod cp dirname mkdir mktemp mv rm sha256sum tar uname gzip; do
+for tool in sh awk chmod cp dirname mkdir mktemp mv rm sha256sum tar tr uname gzip; do
     ln -s "$(command -v "$tool")" "$wget_bin/$tool"
 done
 cat > "$wget_bin/wget" <<'EOF'
@@ -502,5 +597,5 @@ arch_err=$(
 printf '%s\n' "$arch_err" | grep -q 'unsupported architecture: i686' \
     || fail "expected unsupported architecture error, got: $arch_err"
 
-printf 'ok: install.sh fresh install, atomic upgrade, dir guard, checksum, wget fallback, arch guard\n'
+printf 'ok: install.sh fresh install, atomic upgrade, dynamic UUID, dir guard, checksum, wget fallback, arch guard\n'
 printf 'ALL DISTRIBUTION TESTS PASSED\n'

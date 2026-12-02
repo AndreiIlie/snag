@@ -57,7 +57,11 @@ repo_dir=$(cd "$repo_dir" && pwd -P)
 gnupg_home=$(mktemp -d "${TMPDIR:-/tmp}/.snag-apt-gpg.XXXXXXXX")
 chmod 700 "$gnupg_home"
 stage=$(mktemp -d "$repo_dir/.snag-apt-stage.XXXXXXXX")
+old_dist_backup=""
 cleanup() {
+    if [ -n "$old_dist_backup" ] && [ -d "$old_dist_backup" ] && [ ! -d "$repo_dir/dists/stable" ]; then
+        mv "$old_dist_backup" "$repo_dir/dists/stable" >/dev/null 2>&1 || true
+    fi
     gpgconf --homedir "$gnupg_home" --kill gpg-agent >/dev/null 2>&1 || true
     rm -rf -- "$gnupg_home" "$stage"
 }
@@ -185,9 +189,13 @@ for staged_deb in "$stage_pool_dir"/*.deb; do
     [ -f "$staged_deb" ] || continue
     mv -f "$staged_deb" "$repo_dir/pool/main/s/snag/$(basename "$staged_deb")"
 done
+trap '' HUP INT TERM
 if [ -d "$repo_dir/dists/stable" ]; then
-    mv "$repo_dir/dists/stable" "$stage/old-stable"
+    old_dist_backup="$stage/old-stable"
+    mv "$repo_dir/dists/stable" "$old_dist_backup"
 fi
 mv "$dist_dir" "$repo_dir/dists/stable"
+old_dist_backup=""
 mv -f "$stage/snag.gpg" "$repo_dir/snag.gpg"
 mv -f "$stage/.nojekyll" "$repo_dir/.nojekyll"
+trap 'exit 1' HUP INT TERM
