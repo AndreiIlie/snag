@@ -4,6 +4,27 @@ Snag captures your Linux desktop and lets you crop and annotate the image before
 
 ## Installation
 
+### Quick install (Linux, no sudo)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AndreiIlie/snag/main/install.sh | sh
+```
+
+This downloads the latest Linux release (`x86_64` or `aarch64`), verifies its SHA-256 checksum, and installs `snag` to `~/.local/bin/snag` along with the desktop launcher, icon, and optional GNOME Shell extension under `~/.local/share/`. Include `~/.local/bin` in your desktop session's `PATH` so launchers and shortcuts can find `snag`.
+
+### Debian or Ubuntu (APT repository)
+
+```sh
+sudo install -dm755 /etc/apt/keyrings
+curl -fsSL https://andreiilie.github.io/snag/snag.gpg | sudo tee /etc/apt/keyrings/snag.gpg >/dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/snag.gpg] https://andreiilie.github.io/snag stable main" | sudo tee /etc/apt/sources.list.d/snag.list >/dev/null
+sudo apt update && sudo apt install snag
+```
+
+The package installs the binary, Snag launcher, icon, copyright notices, and optional Snag Window Bounds extension for GNOME Shell 50, and receives updates through `apt upgrade`.
+
+### Build from source
+
 Build from a checkout with a current stable Rust toolchain (including Cargo) and a C linker.
 
 ```sh
@@ -11,7 +32,7 @@ git clone https://github.com/AndreiIlie/snag.git
 cd snag
 ```
 
-### Debian or Ubuntu package
+#### Debian or Ubuntu package
 
 Install Git, a C toolchain and `dpkg-dev` on the build machine. With Rust installed, run the following from the checkout.
 
@@ -24,7 +45,7 @@ The script prints the exact package path under `target/deb/` (or `$CARGO_TARGET_
 
 Two builds from the same commit produce byte-identical packages with the same architecture, toolchain, system libraries, packaging tools and `SOURCE_DATE_EPOCH`, even when the checkout and target directories differ. By default the script uses the commit timestamp. Build on the oldest release you intend to support because the package records its required glibc version. For example, a package requiring glibc 2.43 from Ubuntu 26.04 cannot run on Ubuntu 24.04 with glibc 2.39.
 
-### Single binary
+#### Single binary
 
 ```sh
 cargo build --release --locked
@@ -53,7 +74,7 @@ X11 captures directly. The interactive save dialog uses the FileChooser portal o
 
 Window selection works directly on X11, Sway, Hyprland and Niri. On Niri, a window needs a reported viewport position. Niri 26.04 reports these for floating windows. Drag to select in Niri Overview or on an output where a fullscreen window makes visibility uncertain. On other desktops, or whenever Snag cannot identify the window under the pointer, drag to select.
 
-On GNOME Wayland, enable **Snag Window Bounds** for your account in **Extensions** after installing the Debian package. It provides window selection and lets [Snag's shortcut](#gnome) capture open Shell menus. If it is missing, sign out and back in. To enable it from a terminal in your session, run this command.
+On GNOME Wayland, enable **Snag Window Bounds** for your account in **Extensions** after installing with `install.sh` or the Debian package. It provides window selection and lets [Snag's shortcut](#gnome) capture open Shell menus. If it is missing, sign out and back in. To enable it from a terminal in your session, run this command.
 
 ```sh
 gnome-extensions enable snag-window-bounds@andreiilie.github.io

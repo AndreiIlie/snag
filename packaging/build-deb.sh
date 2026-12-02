@@ -127,7 +127,7 @@ Description: Screenshot, annotation and clipboard tool
 CONTROL
 find "$pkg" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
 deb=snag_${version}_${arch}.deb
-dpkg-deb --root-owner-group --uniform-compression --threads-max=1 -Zxz -z6 -Snone \
+DPKG_DEB_THREADS_MAX=1 dpkg-deb --root-owner-group --uniform-compression -Zxz -z6 -Snone \
     --build "$pkg" "$work/$deb" >&2
 mv -f "$work/$deb" "$out/$deb"
 printf '%s\n' "$out/$deb"

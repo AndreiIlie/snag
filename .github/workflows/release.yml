@@ -1,0 +1,183 @@
+# Release pipeline for Snag.
+#
+# Required repository configuration before pushing a v* tag:
+#   - Secret APT_GPG_PRIVATE_KEY: ASCII-armored GPG private key for APT repo signing.
+#   - Secret APT_GPG_PASSPHRASE (optional): passphrase if the GPG key is protected.
+#   - GitHub Pages source set to deploy from the `gh-pages` branch, root directory.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.deb_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target_arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-22.04-arm
+            target_arch: aarch64
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            printf 'Tag %s does not match Cargo.toml version v%s\n' "$GITHUB_REF_NAME" "$version" >&2
+            exit 1
+          fi
+
+      - name: Ensure packaging tools are installed
+        run: |
+          if ! command -v dpkg-shlibdeps >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y dpkg-dev
+          fi
+
+      - name: Build Debian package and release tarball
+        env:
+          TARGET_ARCH: ${{ matrix.target_arch }}
+        run: |
+          deb=$(packaging/build-deb.sh)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          tarball=$(packaging/build-tarball.sh \
+            --binary "${CARGO_TARGET_DIR:-target}/${host}/release/snag" \
+            --arch "$TARGET_ARCH")
+          mkdir -p dist
+          cp "$deb" "$tarball" dist/
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.deb_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          LC_ALL=C sha256sum -- *.tar.gz *.deb > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber release-assets/*
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              release-assets/*
+          fi
+
+  apt-repo:
+    name: Update signed APT repository on GitHub Pages
+    needs:
+      - build
+      - release
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: gh-pages
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Debian packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Ensure APT repository tools are installed
+        run: |
+          if ! command -v dpkg-scanpackages >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y dpkg-dev gnupg
+          fi
+
+      - name: Prepare gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init gh-pages-repo
+          cd gh-pages-repo
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          if git -c "http.https://github.com/.extraheader=${auth_header}" \
+            ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git -c "http.https://github.com/.extraheader=${auth_header}" \
+              fetch --depth=1 origin gh-pages
+            git checkout -B gh-pages FETCH_HEAD
+          else
+            git checkout --orphan gh-pages
+          fi
+
+      - name: Update and sign APT repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          packaging/build-apt-repo.sh --repo-dir gh-pages-repo release-assets/*.deb
+
+      - name: Commit and push gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          cd gh-pages-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            printf 'APT repository already up to date.\n'
+            exit 0
+          fi
+          git commit -m "Update APT repository for ${GITHUB_REF_NAME}"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            push origin HEAD:refs/heads/gh-pages
