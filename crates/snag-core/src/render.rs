@@ -34,15 +34,6 @@ impl fmt::Display for RenderError {
 }
 impl Error for RenderError {}
 
-/// Write one tightly packed premultiplied RGBA8 frame into the caller's buffer.
-pub fn render_overlay(
-    backdrop: &mut Backdrop<'_>,
-    overlay: &Overlay,
-    buffer: &mut [u8],
-) -> Result<(), RenderError> {
-    render_overlay_for(backdrop, overlay, 0, buffer)
-}
-
 /// Write the frame of one monitor's window.
 pub fn render_overlay_for(
     backdrop: &mut Backdrop<'_>,
@@ -270,13 +261,13 @@ mod tests {
             let mut overlay = Overlay::new(view, ScaleFactor::ONE);
             overlay.set_windows(vec![window], outputs);
             let mut before = vec![0; 240 * 240 * 4];
-            render_overlay(&mut backdrop, &overlay, &mut before).unwrap();
-            overlay.pointer_moved(Point { x: 100., y: 180. });
+            render_overlay_for(&mut backdrop, &overlay, 0, &mut before).unwrap();
+            overlay.pointer_moved_at(0, Point { x: 100., y: 180. });
             let mut after = vec![0; before.len()];
-            render_overlay(&mut backdrop, &overlay, &mut after).unwrap();
+            render_overlay_for(&mut backdrop, &overlay, 0, &mut after).unwrap();
             let center = 4 * (180 * 240 + 100);
             assert_ne!(before[center], after[center]);
-            for (_, hit) in overlay.toolbar().unwrap().buttons() {
+            for (_, hit) in overlay.toolbar_at(0).unwrap().buttons() {
                 for y in hit.top()..hit.bottom() {
                     let start = 4 * (y * 240 + hit.left()) as usize;
                     let end = start + 4 * hit.width() as usize;
@@ -346,16 +337,16 @@ mod tests {
         let image = RgbaImage::new(size.0, size.1, [200, 200, 200, 255].repeat(160 * 100)).unwrap();
         let mut backdrop = Backdrop::new(&image);
         let mut buffer = vec![0; 80 * 50 * 4];
-        render_overlay(&mut backdrop, &overlay, &mut buffer).unwrap();
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut buffer).unwrap();
         let pixel = |buffer: &[u8], x: usize| buffer.as_chunks::<4>().0[32 * 80 + x];
         let background = pixel(&buffer, 42);
-        overlay.pointer_moved(Point { x: 36., y: 32. });
-        assert_eq!(overlay.cursor(), Cursor::Arrow);
-        render_overlay(&mut backdrop, &overlay, &mut buffer).unwrap();
+        overlay.pointer_moved_at(0, Point { x: 36., y: 32. });
+        assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut buffer).unwrap();
         assert_ne!(pixel(&buffer, 38), background);
         assert_eq!(pixel(&buffer, 42), background);
-        overlay.pointer_moved(Point { x: 42., y: 32. });
-        assert_eq!(overlay.cursor(), Cursor::Crosshair);
+        overlay.pointer_moved_at(0, Point { x: 42., y: 32. });
+        assert_eq!(overlay.cursor_at(0), Cursor::Crosshair);
     }
 
     #[test]
@@ -418,15 +409,16 @@ mod tests {
         let image = RgbaImage::new(400, 200, [200, 60, 10, 255].repeat(400 * 200)).unwrap();
         let view = View::fit((400, 200), (200, 200)).unwrap();
         let mut overlay = Overlay::new(view, ScaleFactor::ONE);
-        overlay.pointer_moved(Point { x: 20.0, y: 70.0 });
+        overlay.pointer_moved_at(0, Point { x: 20.0, y: 70.0 });
         overlay.press();
-        overlay.pointer_moved(Point { x: 130.0, y: 120.0 });
+        overlay.pointer_moved_at(0, Point { x: 130.0, y: 120.0 });
         overlay.release();
         let mut backdrop = Backdrop::new(&image);
         let mut words = vec![0; 200 * 200];
-        render_overlay(
+        render_overlay_for(
             &mut backdrop,
             &overlay,
+            0,
             bytemuck::cast_slice_mut(&mut words),
         )
         .unwrap();
@@ -434,7 +426,7 @@ mod tests {
         assert_eq!(words[0], 0);
         assert_eq!(words[60 * 200 + 5], 0x641e05);
         assert_eq!(words[90 * 200 + 60], 0xc83c0a);
-        for (button, r) in overlay.toolbar().unwrap().buttons() {
+        for (button, r) in overlay.toolbar_at(0).unwrap().buttons() {
             let background = if overlay.active(button) {
                 0x1c68ac
             } else {
@@ -450,9 +442,10 @@ mod tests {
             );
         }
         let first = words.clone();
-        render_overlay(
+        render_overlay_for(
             &mut backdrop,
             &overlay,
+            0,
             bytemuck::cast_slice_mut(&mut words),
         )
         .unwrap();
@@ -471,9 +464,9 @@ mod tests {
             let start = (y * 80 + x) * 4;
             &frame[start..start + 4]
         }
-        render_overlay(&mut backdrop, &overlay, &mut frame).unwrap();
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut frame).unwrap();
         // Everything outside the resting bar's buttons is dimmed.
-        let bar: Vec<_> = overlay.toolbar().unwrap().buttons().collect();
+        let bar: Vec<_> = overlay.toolbar_at(0).unwrap().buttons().collect();
         assert_eq!(bar.len(), 2);
         for (i, p) in frame.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (i as u32 % 80, i as u32 / 80);
@@ -482,10 +475,10 @@ mod tests {
             });
             assert!(on_button || *p == [64, 0, 0, 192], "({x}, {y})");
         }
-        overlay.pointer_moved(Point { x: 12.0, y: 12.0 });
+        overlay.pointer_moved_at(0, Point { x: 12.0, y: 12.0 });
         overlay.press();
-        overlay.pointer_moved(Point { x: 68.0, y: 68.0 });
-        render_overlay(&mut backdrop, &overlay, &mut frame).unwrap();
+        overlay.pointer_moved_at(0, Point { x: 68.0, y: 68.0 });
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut frame).unwrap();
         assert_eq!(pixel(&frame, 0, 0), [64, 0, 0, 192]);
         assert_eq!(pixel(&frame, 40, 40), [128, 0, 0, 128]);
         assert_eq!(pixel(&frame, 22, 12), BORDER);
@@ -493,11 +486,11 @@ mod tests {
         assert_eq!(pixel(&frame, 42, 12), HANDLE);
         assert_eq!(pixel(&frame, 43, 12), BORDER);
         let first = frame.clone();
-        render_overlay(&mut backdrop, &overlay, &mut frame).unwrap();
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut frame).unwrap();
         assert_eq!(frame, first);
         overlay.release();
-        overlay.set_view(view, ScaleFactor::new(2.0).unwrap());
-        render_overlay(&mut backdrop, &overlay, &mut frame).unwrap();
+        overlay.set_view_at(0, view, ScaleFactor::new(2.0).unwrap());
+        render_overlay_for(&mut backdrop, &overlay, 0, &mut frame).unwrap();
         assert_eq!(pixel(&frame, 22, 13), BORDER);
         assert_eq!(pixel(&frame, 22, 14), [128, 0, 0, 128]);
         assert_eq!(pixel(&frame, 45, 12), HANDLE);

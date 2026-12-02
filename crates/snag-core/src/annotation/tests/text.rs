@@ -119,12 +119,12 @@ fn crop_through_accents_matches_frame_and_excludes_caret() {
     let image = RgbaImage::new(480, 480, [80, 70, 60, 255].repeat(480 * 480)).unwrap();
     let mut backdrop = Backdrop::new(&image);
     let mut frame = vec![0; 480 * 480 * 4];
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     let [caret_x, _, _] = o.text_caret().unwrap();
     let caret = (100 * 480 + caret_x.round() as usize) * 4;
     let editing = frame.clone();
     o.key(Key::Copy);
-    render_overlay(&mut backdrop, &o, &mut frame).unwrap();
+    render_overlay_for(&mut backdrop, &o, 0, &mut frame).unwrap();
     assert_ne!(&editing[caret..caret + 4], &frame[caret..caret + 4]);
     let crop = PixelRect::new(103, 86, caret_x.ceil() as u32 + 3, 109).unwrap();
     let out =
@@ -145,13 +145,13 @@ fn fitted_view_preserves_draft_and_maps_ink_and_caret() {
     let mut o = editor();
     type_text(&mut o, "É");
     let caret = o.text_caret();
-    o.reset_pointer();
+    o.reset_pointer_for(0);
     let view = View::fit((480, 480), (240, 280)).unwrap();
-    o.set_view(view, ScaleFactor::ONE);
+    o.set_view_at(0, view, ScaleFactor::ONE);
     assert_eq!(o.text_caret(), caret);
     let image = RgbaImage::new(480, 480, [30, 40, 50, 255].repeat(480 * 480)).unwrap();
     let mut frame = vec![0; 240 * 280 * 4];
-    render_overlay(&mut Backdrop::new(&image), &o, &mut frame).unwrap();
+    render_overlay_for(&mut Backdrop::new(&image), &o, 0, &mut frame).unwrap();
     let pixels = frame.as_chunks::<4>().0;
     let ink = |x: usize, y: usize| pixels[y * 240 + x][0] > 100;
     assert!((60..79).any(|y| (50..61).any(|x| ink(x, y))));

@@ -447,9 +447,9 @@ impl OverlayWindow for SelectRegion {
         let view = View::fit(capture, (160, 80)).unwrap();
         let mut overlay =
             Overlay::new(view, ScaleFactor::ONE).with_accept_on_select(accept_on_select);
-        overlay.pointer_moved(Point { x: 0., y: 0. });
+        overlay.pointer_moved_at(0, Point { x: 0., y: 0. });
         overlay.press();
-        overlay.pointer_moved(Point { x: 80., y: 79. });
+        overlay.pointer_moved_at(0, Point { x: 80., y: 79. });
         let (_, action) = if self.cancel {
             overlay.key(Key::Escape)
         } else {
@@ -597,12 +597,15 @@ fn gui_copy_and_save_deliver_the_drawn_annotation_in_the_crop() {
     }));
     let mut overlay = Overlay::new(View::fit((128, 96), (128, 96)).unwrap(), ScaleFactor::ONE);
     let drag = |o: &mut Overlay, start: (f64, f64), end: (f64, f64)| {
-        o.pointer_moved(Point {
-            x: start.0,
-            y: start.1,
-        });
+        o.pointer_moved_at(
+            0,
+            Point {
+                x: start.0,
+                y: start.1,
+            },
+        );
         o.press();
-        o.pointer_moved(Point { x: end.0, y: end.1 });
+        o.pointer_moved_at(0, Point { x: end.0, y: end.1 });
         o.release();
     };
     drag(&mut overlay, (10., 10.), (110., 76.));

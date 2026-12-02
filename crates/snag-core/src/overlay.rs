@@ -134,9 +134,6 @@ impl Overlay {
         self.accept_on_select
     }
 
-    pub fn set_view(&mut self, view: View, scale: ScaleFactor) -> bool {
-        self.set_view_at(0, view, scale)
-    }
     pub fn set_view_at(&mut self, monitor: usize, view: View, scale: ScaleFactor) -> bool {
         let current = &mut self.monitors[monitor];
         if current.view == view && current.scale == scale {
@@ -169,14 +166,8 @@ impl Overlay {
     pub fn focus_monitor(&mut self, monitor: usize) -> bool {
         self.pointer.is_none() && std::mem::replace(&mut self.active, monitor) != monitor
     }
-    pub fn view(&self) -> View {
-        self.view_at(0)
-    }
     pub fn view_at(&self, monitor: usize) -> View {
         self.monitors[monitor].view
-    }
-    pub fn scale(&self) -> ScaleFactor {
-        self.scale_at(0)
     }
     pub fn scale_at(&self, monitor: usize) -> ScaleFactor {
         self.monitors[monitor].scale
@@ -194,9 +185,6 @@ impl Overlay {
         self.selection.map(Selection::rect)
     }
 
-    pub fn toolbar(&self) -> Option<Toolbar> {
-        self.toolbar_at(0)
-    }
     /// The toolbar is drawn on one monitor: the active one when it shows part of the
     /// region, else the one showing the region's bottom-right corner.
     pub fn toolbar_at(&self, monitor: usize) -> Option<Toolbar> {
@@ -296,9 +284,6 @@ impl Overlay {
             .capture_point(pointer.position)
     }
 
-    pub fn cursor(&self) -> Cursor {
-        self.cursor_at(0)
-    }
     pub fn cursor_at(&self, monitor: usize) -> Cursor {
         if let Some((_, _, drag)) = self.drag {
             return match drag {
@@ -325,9 +310,6 @@ impl Overlay {
         }
     }
 
-    pub fn pointer_moved(&mut self, pointer: Point) -> bool {
-        self.pointer_moved_at(0, pointer)
-    }
     pub fn pointer_moved_at(&mut self, monitor: usize, pointer: Point) -> bool {
         self.pointer_moved_on(monitor, monitor, pointer)
     }
@@ -620,16 +602,10 @@ impl Overlay {
         }
     }
 
-    pub fn pointer_left(&mut self) -> bool {
-        self.pointer_left_at(0)
-    }
     pub fn pointer_left_at(&mut self, monitor: usize) -> bool {
         self.pointer.take_if(|p| p.window == monitor).is_some() && self.hover.take().is_some()
     }
 
-    pub fn reset_pointer(&mut self) -> bool {
-        self.reset_pointer_for(0)
-    }
     /// Forget the pointer, press and drag that one monitor's window owns, leaving a
     /// gesture on another monitor alone.
     pub fn reset_pointer_for(&mut self, monitor: usize) -> bool {
@@ -700,10 +676,10 @@ mod tests {
         )
     }
     fn drag(overlay: &mut Overlay, start: Point, end: Point) {
-        overlay.pointer_moved(start);
+        overlay.pointer_moved_at(0, start);
         overlay.press();
-        overlay.pointer_moved(end);
-        assert!(overlay.toolbar().is_none());
+        overlay.pointer_moved_at(0, end);
+        assert!(overlay.toolbar_at(0).is_none());
         assert_eq!(overlay.release().1, None);
     }
 
@@ -738,31 +714,31 @@ mod tests {
             buttons(&overlay, 0),
             [Button::CaptureAll, Button::Close(Action::Cancel)]
         );
-        let resting = overlay.toolbar();
+        let resting = overlay.toolbar_at(0);
         let start = at(100, 100);
         let end = at(300, 200);
         for points in [&[][..], &[at(300, 100)], &[end, start]] {
-            overlay.pointer_moved(start);
+            overlay.pointer_moved_at(0, start);
             assert!(overlay.press());
-            assert!(overlay.toolbar().is_none());
+            assert!(overlay.toolbar_at(0).is_none());
             for &point in points {
-                overlay.pointer_moved(point);
+                overlay.pointer_moved_at(0, point);
             }
             assert_eq!(overlay.release(), (true, None));
             assert_eq!(overlay.crop(), None);
-            assert_eq!(overlay.toolbar(), resting);
+            assert_eq!(overlay.toolbar_at(0), resting);
         }
 
-        overlay.pointer_moved(start);
+        overlay.pointer_moved_at(0, start);
         overlay.press();
-        overlay.pointer_moved(end);
+        overlay.pointer_moved_at(0, end);
         assert!(overlay.crop().is_some());
         assert!(overlay.cancel_gesture_for(0));
         assert_eq!(overlay.release().1, None);
         assert_eq!(overlay.crop(), None);
         drag(&mut overlay, end, end);
         assert_eq!(overlay.crop(), None);
-        assert_eq!(overlay.toolbar(), resting);
+        assert_eq!(overlay.toolbar_at(0), resting);
         assert_eq!(
             click(&mut overlay, 0, Button::Close(Action::Cancel)),
             (false, Some(Action::Cancel))
@@ -774,8 +750,8 @@ mod tests {
     fn drawing_moving_and_resizing_reach_the_last_pixel() {
         let mut overlay = canvas();
         assert_eq!(overlay.crop(), None);
-        assert!(!overlay.pointer_moved(at(10, 20)));
-        assert_eq!(overlay.cursor(), Cursor::Crosshair);
+        assert!(!overlay.pointer_moved_at(0, at(10, 20)));
+        assert_eq!(overlay.cursor_at(0), Cursor::Crosshair);
         drag(&mut overlay, at(10, 20), at(1919, 1079));
         assert_eq!(overlay.crop(), PixelRect::new(10, 20, 1920, 1080));
         drag(&mut overlay, at(30, 40), at(0, 0));
@@ -791,8 +767,8 @@ mod tests {
         drag(&mut overlay, at(0, 0), at(0, 0));
         assert_eq!(overlay.crop(), PixelRect::new(3, 4, 220, 180));
         overlay.press();
-        overlay.pointer_moved(at(30, 30));
-        overlay.pointer_moved(at(0, 0));
+        overlay.pointer_moved_at(0, at(30, 30));
+        overlay.pointer_moved_at(0, at(0, 0));
         overlay.release();
         assert_eq!(overlay.crop(), PixelRect::new(0, 0, 220, 180));
     }
@@ -804,13 +780,13 @@ mod tests {
             drag(&mut overlay, at(30, 30), at(220, 180));
             let selection = overlay.selection.unwrap();
             let start = selection.handle_position(handle);
-            overlay.pointer_moved(at(start.x as i32, start.y as i32));
-            assert_eq!(overlay.cursor(), Cursor::Resize(handle));
+            overlay.pointer_moved_at(0, at(start.x as i32, start.y as i32));
+            assert_eq!(overlay.cursor_at(0), Cursor::Resize(handle));
             assert!(overlay.press());
-            assert!(overlay.pointer_moved(at(0, 0)));
+            assert!(overlay.pointer_moved_at(0, at(0, 0)));
             let to = PixelPoint { x: 90, y: 60 };
-            assert!(overlay.pointer_moved(at(90, 60)));
-            assert!(!overlay.pointer_moved(at(90, 60)));
+            assert!(overlay.pointer_moved_at(0, at(90, 60)));
+            assert!(!overlay.pointer_moved_at(0, at(90, 60)));
             overlay.release();
             assert_eq!(overlay.selection, selection.resized(handle, to));
         }
@@ -826,8 +802,8 @@ mod tests {
             let centre = view.window_point(selection.handle_position(handle));
             // Eight window pixels from the handle is sixteen capture pixels at this fit.
             let press = at(centre.x as i32 + 8, centre.y as i32);
-            overlay.pointer_moved(press);
-            assert_eq!(overlay.cursor(), Cursor::Resize(handle));
+            overlay.pointer_moved_at(0, press);
+            assert_eq!(overlay.cursor_at(0), Cursor::Resize(handle));
             drag(&mut overlay, press, at(98, 160));
             let target = PixelPoint { x: 180, y: 120 };
             assert_eq!(overlay.selection(), selection.resized(handle, target));
@@ -841,8 +817,8 @@ mod tests {
         drag(&mut overlay, at(30, 130), at(120, 190));
         let expected = PixelRect::new(60, 60, 240, 180);
         assert_eq!(overlay.crop(), expected);
-        overlay.pointer_moved(at(70, 150));
-        assert_eq!(overlay.cursor(), Cursor::Move);
+        overlay.pointer_moved_at(0, at(70, 150));
+        assert_eq!(overlay.cursor_at(0), Cursor::Move);
         for p in [at(2, 3), at(70, 150), at(30, 130)] {
             drag(&mut overlay, p, p);
             assert_eq!(overlay.crop(), expected);
@@ -855,17 +831,17 @@ mod tests {
     fn buttons_and_shortcuts_choose_actions() {
         let mut overlay = canvas();
         drag(&mut overlay, at(40, 40), at(300, 200));
-        for (button, rect) in overlay.toolbar().unwrap().buttons() {
+        for (button, rect) in overlay.toolbar_at(0).unwrap().buttons() {
             let Button::Close(action) = button else {
                 continue;
             };
             let point = at(rect.left() as i32 + 1, rect.top() as i32 + 1);
-            overlay.pointer_moved(point);
-            assert_eq!(overlay.cursor(), Cursor::Arrow);
+            overlay.pointer_moved_at(0, point);
+            assert_eq!(overlay.cursor_at(0), Cursor::Arrow);
             assert!(!overlay.press());
-            overlay.pointer_moved(at(2, 1));
+            overlay.pointer_moved_at(0, at(2, 1));
             assert_eq!(overlay.release(), (false, None));
-            overlay.pointer_moved(point);
+            overlay.pointer_moved_at(0, point);
             overlay.press();
             assert_eq!(overlay.release(), (false, Some(action)));
         }
@@ -944,7 +920,7 @@ mod tests {
 
         let single = canvas();
         assert_eq!(buttons(&single, 0), resting[1..]);
-        let bar = single.toolbar().unwrap();
+        let bar = single.toolbar_at(0).unwrap();
         let (first, last) = (
             bar.buttons().next().unwrap().1,
             bar.buttons().last().unwrap().1,
@@ -1025,7 +1001,7 @@ mod tests {
         drag(&mut overlay, at(100, 100), at(400, 300));
         overlay.use_fixture_fonts();
         overlay.key(Key::Tool(Tool::Text));
-        overlay.pointer_moved(at(200, 200));
+        overlay.pointer_moved_at(0, at(200, 200));
         overlay.press();
         overlay.release();
         overlay.key(Key::Character('a'));
@@ -1084,7 +1060,7 @@ mod tests {
         assert!(Overlay::new_monitors(vec![]).is_none());
         assert!(
             Overlay::new_monitors(vec![
-                (overlay.view(), ScaleFactor::ONE),
+                (overlay.view_at(0), ScaleFactor::ONE),
                 (mismatched, ScaleFactor::ONE)
             ])
             .is_none()

@@ -263,7 +263,7 @@ mod tests {
         ] {
             let mut overlay = Overlay::new(View::fit(size, size).unwrap(), ScaleFactor::ONE);
             overlay.set_windows_with_centers(frames.clone(), vec![]);
-            overlay.pointer_moved(point);
+            overlay.pointer_moved_at(0, point);
             overlay.press();
             overlay.release();
             assert_eq!(overlay.crop(), expected);
