@@ -15,3 +15,20 @@ Homepage: https://github.com/AndreiIlie/snag
 Description: Screenshot, annotation and clipboard tool
  Capture and annotate screenshots on Linux, then save or copy them as PNG.
 
+Package: snag
+Version: 0.1.1
+Architecture: arm64
+Maintainer: Andrei Ilie <8228685+AndreiIlie@users.noreply.github.com>
+Depends: libc6 (>= 2.35), libgcc-s1 (>= 4.2), libwayland-client0, libxkbcommon0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon-x11-0, xdg-desktop-portal
+Recommends: xdg-desktop-portal-gnome | xdg-desktop-portal-kde | xdg-desktop-portal-gtk, hicolor-icon-theme
+Filename: pool/main/s/snag/snag_0.1.1_arm64.deb
+Size: 1901036
+MD5sum: a00e1985bb5314e362cd20e9c09e52bd
+SHA1: 7a05704551cece0da9f554e6e95668282455abae
+SHA256: 58238ade6f3f551b05276b11d5b0b71f44bec0208809e2bd56aca3e5653260aa
+Section: graphics
+Priority: optional
+Homepage: https://github.com/AndreiIlie/snag
+Description: Screenshot, annotation and clipboard tool
+ Capture and annotate screenshots on Linux, then save or copy them as PNG.
+
