@@ -56,14 +56,6 @@ fi
 
 if [ -z "$arch" ]; then
     arch=$(snag_host_arch)
-else
-    case "$arch" in
-        x86_64|aarch64) ;;
-        *)
-            printf 'Unsupported architecture: %s (expected x86_64 or aarch64)\n' "$arch" >&2
-            exit 1
-            ;;
-    esac
 fi
 
 target_triple=$(snag_target_triple "$arch")

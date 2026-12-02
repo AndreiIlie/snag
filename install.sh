@@ -81,27 +81,28 @@ sha256_file() {
     fi
 }
 
-verify_checksum() {
+resolve_tarball_entry() {
     _sums_file=$1
-    _filename=$2
-    _target_file=$3
-
-    _expected=$(awk -v f="$_filename" '
+    _arch=$2
+    _matches=$(awk -v suffix="-linux-${_arch}.tar.gz" '
         NF >= 2 {
             name = $2
             sub(/^\*/, "", name)
-            if (name == f) {
-                print tolower($1)
-                exit
+            if (substr(name, 1, 5) == "snag-" &&
+                length(name) > 5 + length(suffix) &&
+                substr(name, length(name) - length(suffix) + 1) == suffix &&
+                index(name, "/") == 0) {
+                print tolower($1) " " name
             }
         }
     ' "$_sums_file")
-    [ -n "$_expected" ] || die "missing SHA-256 entry for $_filename in SHA256SUMS"
-
-    _actual=$(sha256_file "$_target_file")
-    if [ "$_actual" != "$_expected" ]; then
-        die "SHA-256 mismatch for $_filename (expected $_expected, got $_actual)"
+    _count=$(printf '%s\n' "$_matches" | awk 'NF > 0 { n++ } END { print n + 0 }')
+    if [ "$_count" -eq 0 ]; then
+        die "missing SHA-256 entry for Linux $_arch tarball in SHA256SUMS"
+    elif [ "$_count" -gt 1 ]; then
+        die "multiple SHA-256 entries match Linux $_arch tarball in SHA256SUMS"
     fi
+    printf '%s\n' "$_matches"
 }
 
 install_file() {
@@ -127,11 +128,6 @@ main() {
     arch=$(detect_arch)
     downloader=$(choose_downloader)
     tag=$(resolve_latest_tag "$downloader")
-    version=${tag#v}
-    # Match GitHub Releases asset normalization for '+' and '~' in version strings.
-    asset_version=$(printf '%s' "$version" | tr '~+' '..')
-
-    tarball="snag-${asset_version}-linux-${arch}.tar.gz"
     release_base="${REPO_URL}/releases/download/${tag}"
 
     TMP_DIR=""
@@ -146,15 +142,30 @@ main() {
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/.snag-install.XXXXXXXX")
 
     printf 'Downloading Snag %s (%s)...\n' "$tag" "$arch"
-    download_file "$downloader" "${release_base}/${tarball}" "$TMP_DIR/$tarball"
     download_file "$downloader" "${release_base}/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
 
-    verify_checksum "$TMP_DIR/SHA256SUMS" "$tarball" "$TMP_DIR/$tarball"
+    entry=$(resolve_tarball_entry "$TMP_DIR/SHA256SUMS" "$arch")
+    expected_sha=${entry%% *}
+    tarball=${entry#* }
+
+    download_file "$downloader" "${release_base}/${tarball}" "$TMP_DIR/$tarball"
+    actual_sha=$(sha256_file "$TMP_DIR/$tarball")
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        die "SHA-256 mismatch for $tarball (expected $expected_sha, got $actual_sha)"
+    fi
 
     mkdir -p "$TMP_DIR/extract"
     tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR/extract"
 
-    src_dir="$TMP_DIR/extract/snag-${version}-linux-${arch}"
+    src_dir=""
+    src_count=0
+    for src_candidate in "$TMP_DIR/extract"/*; do
+        [ -d "$src_candidate" ] || continue
+        src_dir=$src_candidate
+        src_count=$((src_count + 1))
+    done
+    [ "$src_count" -eq 1 ] || die "release archive must contain exactly one top-level directory"
+
     [ -f "$src_dir/snag" ] || die "release archive is missing snag binary"
     [ -f "$src_dir/snag.desktop" ] || die "release archive is missing snag.desktop"
     [ -f "$src_dir/snag.svg" ] || die "release archive is missing snag.svg"
@@ -170,6 +181,18 @@ main() {
     ext_uuid=${ext_src_dir##*/}
     [ -f "$ext_src_dir/metadata.json" ] && [ -f "$ext_src_dir/extension.js" ] \
         || die "release archive is missing GNOME Shell extension files"
+
+    meta_uuid=$(awk '
+        /"uuid"[[:space:]]*:[[:space:]]*"/ {
+            sub(/^.*"uuid"[[:space:]]*:[[:space:]]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ' "$ext_src_dir/metadata.json")
+    if [ -z "$meta_uuid" ] || [ "$meta_uuid" != "$ext_uuid" ]; then
+        die "extension directory $ext_uuid does not match metadata.json uuid"
+    fi
 
     bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
     data_dir=${XDG_DATA_HOME:-$HOME/.local/share}

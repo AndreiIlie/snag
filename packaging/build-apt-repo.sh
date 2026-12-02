@@ -59,11 +59,16 @@ chmod 700 "$gnupg_home"
 stage=$(mktemp -d "$repo_dir/.snag-apt-stage.XXXXXXXX")
 old_dist_backup=""
 cleanup() {
-    if [ -n "$old_dist_backup" ] && [ -d "$old_dist_backup" ] && [ ! -d "$repo_dir/dists/stable" ]; then
-        mv "$old_dist_backup" "$repo_dir/dists/stable" >/dev/null 2>&1 || true
-    fi
     gpgconf --homedir "$gnupg_home" --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf -- "$gnupg_home" "$stage"
+    rm -rf -- "$gnupg_home"
+    if [ -n "$old_dist_backup" ] && [ -d "$old_dist_backup" ] && [ ! -d "$repo_dir/dists/stable" ]; then
+        if ! mv "$old_dist_backup" "$repo_dir/dists/stable"; then
+            printf 'Failed to restore %s/dists/stable; backup preserved at %s\n' \
+                "$repo_dir" "$old_dist_backup" >&2
+            return
+        fi
+    fi
+    rm -rf -- "$stage"
 }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM

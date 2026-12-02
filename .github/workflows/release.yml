@@ -87,10 +87,10 @@ jobs:
       - name: Normalize asset filenames and generate SHA256SUMS
         run: |
           cd release-assets
-          # GitHub Releases replaces '~' and '+' in uploaded asset filenames with '.'.
-          # Normalize before checksumming so SHA256SUMS matches downloaded release assets.
+          # GitHub Releases normalizes characters outside [A-Za-z0-9._-] to '.' and collapses
+          # consecutive periods. Normalize before checksumming so SHA256SUMS matches served names.
           for file in *.tar.gz *.deb; do
-            safe=$(printf '%s' "$file" | tr '~+' '..')
+            safe=$(printf '%s' "$file" | sed -E 's/[^A-Za-z0-9._-]+/./g; s/\.+/./g; s/^\.//; s/\.$//')
             if [ "$file" != "$safe" ]; then
               mv -- "$file" "$safe"
             fi
@@ -111,6 +111,13 @@ jobs:
               --generate-notes \
               release-assets/*
           fi
+          published=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          while read -r _sum asset; do
+            if ! printf '%s\n' "$published" | grep -Fxq -- "$asset"; then
+              printf 'SHA256SUMS entry %s does not match any published GitHub Release asset\n' "$asset" >&2
+              exit 1
+            fi
+          done < release-assets/SHA256SUMS
 
   apt-repo:
     name: Update signed APT repository on GitHub Pages

@@ -99,7 +99,8 @@ assert set(jobs.keys()) == {"build", "release", "apt-repo"}
 runners = {entry["runner"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
 assert runners == {"ubuntu-22.04", "ubuntu-22.04-arm"}
 assert any("build-tarball.sh --binary" in step.get("run", "") for step in jobs["build"]["steps"])
-assert any("tr '~+' '..'" in step.get("run", "") for step in jobs["release"]["steps"])
+assert any("sed -E" in step.get("run", "") and "SHA256SUMS" in step.get("run", "") for step in jobs["release"]["steps"])
+assert any("--json assets" in step.get("run", "") for step in jobs["release"]["steps"])
 apt_job = jobs["apt-repo"]
 assert apt_job["concurrency"] == {
     "group": "gh-pages",
@@ -267,7 +268,7 @@ grep -q '^Version: 0\.2\.0$' "$apt_repo/dists/stable/main/binary-amd64/Packages"
 grep -q '^Version: 0\.1\.0$' "$apt_repo/dists/stable/main/binary-arm64/Packages" \
     || fail "0.1.0 missing from arm64 Packages"
 
-# Verify with real apt-get update against file:// repo using snag.gpg (including repeated README install under umask 077).
+# Exercise the actual APT setup commands from README.md twice under umask 077, then run apt-get update.
 apt_sandbox="$work/apt-sandbox"
 mkdir -p \
     "$apt_sandbox/etc/apt/sources.list.d" \
@@ -278,18 +279,50 @@ mkdir -p \
 : > "$apt_sandbox/var/lib/dpkg/status"
 : > "$apt_sandbox/etc/apt/sources.list"
 
+readme_apt_script="$work/readme-apt-setup.sh"
+awk '
+    /^### Debian or Ubuntu \(APT repository\)/ { in_sec = 1; next }
+    in_sec && /^```sh$/ { in_code = 1; next }
+    in_code && /^```$/ { exit }
+    in_code && !/^sudo apt / { print }
+' "$root/README.md" | sed "s|/etc/apt|$apt_sandbox/etc/apt|g" > "$readme_apt_script"
+[ -s "$readme_apt_script" ] || fail "could not extract APT setup commands from README.md"
+
+readme_stubs="$work/readme-stubs"
+mkdir -p "$readme_stubs"
+cat > "$readme_stubs/sudo" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+cat > "$readme_stubs/curl" <<'EOF'
+#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+cp "$APT_REPO_DIR/snag.gpg" "$out"
+EOF
+chmod 755 "$readme_stubs/sudo" "$readme_stubs/curl"
+
 (
     umask 077
-    for run in 1 2; do
-        list=$(mktemp "$work/.snag-list.XXXXXXXX")
-        printf 'deb [arch=amd64 signed-by=%s/snag.gpg] file://%s stable main\n' \
-            "$apt_repo" "$apt_repo" > "$list"
-        install -m644 "$list" "$apt_sandbox/etc/apt/sources.list.d/snag.list"
-        rm -f "$list"
-    done
+    APT_REPO_DIR="$apt_repo" PATH="$readme_stubs:$PATH" sh -eu "$readme_apt_script"
+    APT_REPO_DIR="$apt_repo" PATH="$readme_stubs:$PATH" sh -eu "$readme_apt_script"
 )
+assert_eq "$(stat -c '%a' "$apt_sandbox/etc/apt/keyrings/snag.gpg")" "644" \
+    "README keyring mode under umask 077"
 assert_eq "$(stat -c '%a' "$apt_sandbox/etc/apt/sources.list.d/snag.list")" "644" \
-    "APT source list mode under umask 077"
+    "README APT source list mode under umask 077"
+assert_file_eq "$apt_sandbox/etc/apt/keyrings/snag.gpg" "$apt_repo/snag.gpg"
+grep -q "https://andreiilie.github.io/snag stable main" "$apt_sandbox/etc/apt/sources.list.d/snag.list" \
+    || fail "README APT source list missing expected URL"
+
+sed -i "s|https://andreiilie.github.io/snag|file://$apt_repo|g" \
+    "$apt_sandbox/etc/apt/sources.list.d/snag.list"
 
 apt-get \
     -o "Dir::Etc=$apt_sandbox/etc/apt" \
@@ -470,9 +503,12 @@ new_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
 assert_eq "$("$user_home/.local/bin/snag-v1-hardlink")" "snag-dummy-v1" "old inode modified during upgrade"
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "upgraded binary execution"
 
-# Verify install.sh discovers extension UUID dynamically from the archive (not hardcoded).
+# Verify install.sh discovers extension UUID dynamically, reads tarball name from SHA256SUMS,
+# and rejects mismatched metadata.json uuid.
 custom_uuid="custom-ext@example.invalid"
-custom_stage="$work/custom-ext/snag-${version}-linux-${host_arch}"
+custom_ver="1.0.0-rc--1"
+custom_norm_tb="snag-1.0.0.rc.1-linux-${host_arch}.tar.gz"
+custom_stage="$work/custom-ext/snag-${custom_ver}-linux-${host_arch}"
 mkdir -p "$custom_stage/gnome-shell/$custom_uuid"
 cp "$dummy_bin_v2" "$custom_stage/snag"
 cp "$root/packaging/snag.desktop" "$custom_stage/snag.desktop"
@@ -480,18 +516,19 @@ cp "$root/packaging/snag.svg" "$custom_stage/snag.svg"
 for f in $SNAG_GNOME_EXT_FILES; do
     cp "$root/packaging/gnome-shell/$uuid/$f" "$custom_stage/gnome-shell/$custom_uuid/$f"
 done
+sed -i "s|$uuid|$custom_uuid|g" "$custom_stage/gnome-shell/$custom_uuid/metadata.json"
+
 custom_rel="$work/custom-release"
 mkdir -p "$custom_rel"
-tar -C "$work/custom-ext" -czf "$custom_rel/snag-${version}-linux-${host_arch}.tar.gz" \
-    "snag-${version}-linux-${host_arch}"
-(cd "$custom_rel" && sha256sum "snag-${version}-linux-${host_arch}.tar.gz" > SHA256SUMS)
+tar -C "$work/custom-ext" -czf "$custom_rel/$custom_norm_tb" "snag-${custom_ver}-linux-${host_arch}"
+(cd "$custom_rel" && sha256sum "$custom_norm_tb" > SHA256SUMS)
 custom_home="$work/custom-home"
 mkdir -p "$custom_home"
 custom_out=$(
     HOME="$custom_home" \
     TMPDIR="$user_tmp" \
     FAKE_RELEASE_DIR="$custom_rel" \
-    FAKE_RELEASE_VERSION="$version" \
+    FAKE_RELEASE_VERSION="$custom_ver" \
     PATH="$stub_bin:$PATH" \
     sh < "$root/install.sh"
 )
@@ -499,6 +536,35 @@ custom_out=$(
     || fail "install.sh did not discover extension UUID from archive"
 printf '%s\n' "$custom_out" | grep -q "gnome-extensions enable $custom_uuid" \
     || fail "install.sh enable hint did not use discovered extension UUID"
+
+# Mismatched directory name vs metadata.json uuid must be rejected.
+mismatch_stage="$work/mismatch-ext/snag-${version}-linux-${host_arch}"
+mkdir -p "$mismatch_stage/gnome-shell/$custom_uuid"
+cp "$dummy_bin_v2" "$mismatch_stage/snag"
+cp "$root/packaging/snag.desktop" "$mismatch_stage/snag.desktop"
+cp "$root/packaging/snag.svg" "$mismatch_stage/snag.svg"
+for f in $SNAG_GNOME_EXT_FILES; do
+    cp "$root/packaging/gnome-shell/$uuid/$f" "$mismatch_stage/gnome-shell/$custom_uuid/$f"
+done
+mismatch_rel="$work/mismatch-release"
+mkdir -p "$mismatch_rel"
+tar -C "$work/mismatch-ext" -czf "$mismatch_rel/snag-${version}-linux-${host_arch}.tar.gz" \
+    "snag-${version}-linux-${host_arch}"
+(cd "$mismatch_rel" && sha256sum "snag-${version}-linux-${host_arch}.tar.gz" > SHA256SUMS)
+mismatch_home="$work/mismatch-home"
+mkdir -p "$mismatch_home"
+mismatch_err=$(
+    HOME="$mismatch_home" \
+    TMPDIR="$user_tmp" \
+    FAKE_RELEASE_DIR="$mismatch_rel" \
+    FAKE_RELEASE_VERSION="$version" \
+    PATH="$stub_bin:$PATH" \
+    sh < "$root/install.sh" 2>&1 >/dev/null || true
+)
+printf '%s\n' "$mismatch_err" | grep -q 'does not match metadata.json uuid' \
+    || fail "expected metadata.json uuid mismatch error, got: $mismatch_err"
+[ ! -e "$mismatch_home/.local/share/gnome-shell/extensions/$custom_uuid" ] \
+    || fail "install.sh installed mismatched extension directory"
 
 # Existing directory at destination path must fail cleanly without dropping temp files inside it.
 dir_home="$work/dir-dest-home"
