@@ -5,23 +5,17 @@ umask 022
 export LC_ALL=C TZ=UTC
 
 usage() {
-    printf 'Usage: %s --repo-dir DIR [--key-file PATH] DEB [DEB ...]\n' "$0" >&2
+    printf 'Usage: %s --repo-dir DIR DEB [DEB ...]\n' "$0" >&2
     exit 2
 }
 
 repo_dir=""
-key_file=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --repo-dir)
             [ "$#" -ge 2 ] || usage
             repo_dir=$2
-            shift 2
-            ;;
-        --key-file)
-            [ "$#" -ge 2 ] || usage
-            key_file=$2
             shift 2
             ;;
         -h|--help)
@@ -52,13 +46,8 @@ for deb in "$@"; do
     fi
 done
 
-if [ -n "$key_file" ]; then
-    if [ ! -f "$key_file" ]; then
-        printf 'GPG key file not found: %s\n' "$key_file" >&2
-        exit 1
-    fi
-elif [ -z "${APT_GPG_PRIVATE_KEY:-}" ]; then
-    printf 'Missing GPG signing key: set APT_GPG_PRIVATE_KEY or pass --key-file\n' >&2
+if [ -z "${APT_GPG_PRIVATE_KEY:-}" ]; then
+    printf 'Missing GPG signing key: set APT_GPG_PRIVATE_KEY\n' >&2
     exit 1
 fi
 
@@ -67,20 +56,17 @@ repo_dir=$(cd "$repo_dir" && pwd -P)
 
 gnupg_home=$(mktemp -d "${TMPDIR:-/tmp}/.snag-apt-gpg.XXXXXXXX")
 chmod 700 "$gnupg_home"
+stage=$(mktemp -d "$repo_dir/.snag-apt-stage.XXXXXXXX")
 cleanup() {
     gpgconf --homedir "$gnupg_home" --kill gpg-agent >/dev/null 2>&1 || true
-    rm -rf -- "$gnupg_home"
+    rm -rf -- "$gnupg_home" "$stage"
 }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM
 
 export GNUPGHOME="$gnupg_home"
 
-if [ -n "$key_file" ]; then
-    gpg --batch --quiet --import "$key_file"
-else
-    printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-fi
+printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
 
 fpr=$(gpg --batch --list-secret-keys --with-colons | awk -F: '
     $1 == "sec" { in_sec = 1; next }
@@ -100,42 +86,55 @@ else
 fi
 umask 022
 
-pool_dir="$repo_dir/pool/main/s/snag"
-mkdir -p "$pool_dir"
+# Stage the complete repository update off to the side so signing failures never corrupt repo_dir.
+if [ -d "$repo_dir/pool" ]; then
+    cp -a "$repo_dir/pool" "$stage/pool"
+fi
+stage_pool_dir="$stage/pool/main/s/snag"
+mkdir -p "$stage_pool_dir"
+
 for deb in "$@"; do
-    arch=$(dpkg-deb --field "$deb" Architecture)
-    case "$arch" in
+    pkg_name=$(dpkg-deb --field "$deb" Package)
+    pkg_ver=$(dpkg-deb --field "$deb" Version)
+    pkg_arch=$(dpkg-deb --field "$deb" Architecture)
+    case "$pkg_arch" in
         amd64|arm64) ;;
         *)
-            printf 'Unsupported Debian package architecture %s in %s\n' "$arch" "$deb" >&2
+            printf 'Unsupported Debian package architecture %s in %s\n' "$pkg_arch" "$deb" >&2
             exit 1
             ;;
     esac
-    dest="$pool_dir/$(basename "$deb")"
-    if [ "$(realpath -m -- "$deb")" != "$(realpath -m -- "$dest")" ]; then
-        cp -f "$deb" "$dest"
-    fi
+    case "$pkg_name" in
+        ""|*/*|*[[:space:]]*)
+            printf 'Invalid Debian Package field %s in %s\n' "$pkg_name" "$deb" >&2
+            exit 1
+            ;;
+    esac
+    case "$pkg_ver" in
+        ""|*/*|*[[:space:]]*)
+            printf 'Invalid Debian Version field %s in %s\n' "$pkg_ver" "$deb" >&2
+            exit 1
+            ;;
+    esac
+    # Canonical Debian filename ensures dpkg-scanpackages --arch always indexes the package.
+    canonical="${pkg_name}_${pkg_ver}_${pkg_arch}.deb"
+    cp -f "$deb" "$stage_pool_dir/$canonical"
 done
 
-dist_dir="$repo_dir/dists/stable"
+dist_dir="$stage/dists/stable"
 arches="amd64 arm64"
 for arch in $arches; do
     bin_dir="$dist_dir/main/binary-$arch"
     mkdir -p "$bin_dir"
     (
-        cd "$repo_dir"
+        cd "$stage"
         dpkg-scanpackages --multiversion --arch "$arch" pool/main \
             > "dists/stable/main/binary-$arch/Packages"
     )
     gzip -n -9 -c "$bin_dir/Packages" > "$bin_dir/Packages.gz"
 done
 
-if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
-    release_date=$(date -u -d "@$SOURCE_DATE_EPOCH" '+%a, %d %b %Y %H:%M:%S UTC')
-else
-    release_date=$(date -u '+%a, %d %b %Y %H:%M:%S UTC')
-fi
-
+release_date=$(date -u '+%a, %d %b %Y %H:%M:%S UTC')
 release_file="$dist_dir/Release"
 {
     printf 'Origin: Snag\n'
@@ -165,17 +164,30 @@ release_file="$dist_dir/Release"
 } > "$release_file"
 
 gpg --batch --yes --pinentry-mode loopback --passphrase-file "$pass_file" \
-    --local-user "$fpr" --digest-algo SHA512 \
+    --local-user "$fpr" --digest-algo SHA256 \
     --clearsign -o "$dist_dir/InRelease" "$release_file"
 
 gpg --batch --yes --pinentry-mode loopback --passphrase-file "$pass_file" \
-    --local-user "$fpr" --digest-algo SHA512 \
+    --local-user "$fpr" --digest-algo SHA256 \
     --detach-sign --armor -o "$dist_dir/Release.gpg" "$release_file"
 
-gpg --batch --yes --export "$fpr" > "$repo_dir/snag.gpg"
-if [ ! -s "$repo_dir/snag.gpg" ]; then
+gpg --batch --yes --export "$fpr" > "$stage/snag.gpg"
+if [ ! -s "$stage/snag.gpg" ]; then
     printf 'Failed to export GPG public keyring\n' >&2
     exit 1
 fi
 
-: > "$repo_dir/.nojekyll"
+: > "$stage/.nojekyll"
+
+# Commit staged repository into repo_dir only after signing succeeds.
+mkdir -p "$repo_dir/pool/main/s/snag" "$repo_dir/dists"
+for staged_deb in "$stage_pool_dir"/*.deb; do
+    [ -f "$staged_deb" ] || continue
+    mv -f "$staged_deb" "$repo_dir/pool/main/s/snag/$(basename "$staged_deb")"
+done
+if [ -d "$repo_dir/dists/stable" ]; then
+    mv "$repo_dir/dists/stable" "$stage/old-stable"
+fi
+mv "$dist_dir" "$repo_dir/dists/stable"
+mv -f "$stage/snag.gpg" "$repo_dir/snag.gpg"
+mv -f "$stage/.nojekyll" "$repo_dir/.nojekyll"

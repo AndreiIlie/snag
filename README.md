@@ -16,8 +16,8 @@ This downloads the latest Linux release (`x86_64` or `aarch64`), verifies its SH
 
 ```sh
 sudo install -dm755 /etc/apt/keyrings
-curl -fsSL https://andreiilie.github.io/snag/snag.gpg | sudo tee /etc/apt/keyrings/snag.gpg >/dev/null
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/snag.gpg] https://andreiilie.github.io/snag stable main" | sudo tee /etc/apt/sources.list.d/snag.list >/dev/null
+(key=$(mktemp); trap 'rm -f "$key"' 0; curl -fsSL https://andreiilie.github.io/snag/snag.gpg -o "$key" && sudo install -m644 "$key" /etc/apt/keyrings/snag.gpg)
+printf 'deb [arch=%s signed-by=/etc/apt/keyrings/snag.gpg] https://andreiilie.github.io/snag stable main\n' "$(dpkg --print-architecture)" | sudo install -m644 /dev/stdin /etc/apt/sources.list.d/snag.list
 sudo apt update && sudo apt install snag
 ```
 

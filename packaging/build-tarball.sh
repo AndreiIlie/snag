@@ -41,6 +41,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 root=$(pwd -P)
+# shellcheck source=packaging/common.sh
+. "$root/packaging/common.sh"
+
 target=${CARGO_TARGET_DIR:-target}
 if [ -n "$out_dir" ]; then
     mkdir -p "$out_dir"
@@ -51,15 +54,9 @@ else
     out=$target/release-tarballs
 fi
 
+host_arch=$(snag_host_arch)
 if [ -z "$arch" ]; then
-    case "$(uname -m)" in
-        x86_64|amd64) arch=x86_64 ;;
-        aarch64|arm64) arch=aarch64 ;;
-        *)
-            printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2
-            exit 1
-            ;;
-    esac
+    arch=$host_arch
 else
     case "$arch" in
         x86_64|aarch64) ;;
@@ -70,21 +67,7 @@ else
     esac
 fi
 
-version=$(awk '
-    /^\[workspace\.package\]/ { in_section = 1; next }
-    /^\[/ { in_section = 0 }
-    in_section && /^version[[:space:]]*=/ {
-        sub(/^[^"]*"/, "")
-        sub(/".*$/, "")
-        print
-        exit
-    }
-' "$root/Cargo.toml")
-if [ -z "$version" ]; then
-    printf 'Could not determine workspace version from Cargo.toml\n' >&2
-    exit 1
-fi
-
+version=$(snag_workspace_version)
 : "${SOURCE_DATE_EPOCH:=$(git log -1 --format=%ct)}"
 export SOURCE_DATE_EPOCH
 
@@ -94,19 +77,14 @@ if [ -n "$binary" ]; then
         exit 1
     fi
 else
+    if [ "$arch" != "$host_arch" ]; then
+        printf 'Cannot build %s binary natively on %s host; pass --binary for a prebuilt executable\n' \
+            "$arch" "$host_arch" >&2
+        exit 1
+    fi
     mkdir -p "$target"
     target=$(cd "$target" && pwd -P)
-    host=$(rustc -vV | sed -n 's/^host: //p')
-    sysroot=$(rustc --print sysroot)
-    cargo_home=$(realpath -m -- "${CARGO_HOME:-$HOME/.cargo}")
-    sep=$(printf '\037')
-    CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/src/snag"
-    for map in "$cargo_home=/cargo" "$sysroot=/rust" "$target=/target"; do
-        CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${sep}--remap-path-prefix=$map"
-    done
-    export CARGO_ENCODED_RUSTFLAGS
-    cargo build --locked --release --target "$host" --target-dir "$target" -p snag-app
-    binary="$target/$host/release/snag"
+    binary=$(snag_build_release_binary "$root" "$target")
 fi
 
 work=$(mktemp -d "$out/.snag-tarball.XXXXXXXX")
@@ -118,12 +96,9 @@ stage="$work/$name"
 install -Dm755 "$binary" "$stage/snag"
 install -Dm644 "$root/packaging/snag.desktop" "$stage/snag.desktop"
 install -Dm644 "$root/packaging/snag.svg" "$stage/snag.svg"
-uuid=snag-window-bounds@andreiilie.github.io
-for file in extension.js metadata.json popupShortcuts.js; do
-    install -Dm644 "$root/packaging/gnome-shell/$uuid/$file" \
-        "$stage/gnome-shell/$uuid/$file"
-done
+snag_stage_gnome_extension "$root" "$stage/gnome-shell"
 install -Dm644 "$root/LICENSE" "$stage/LICENSE"
+snag_write_copyright "$root" "$work" "$stage/THIRD_PARTY_NOTICES"
 
 tarball="${name}.tar.gz"
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \

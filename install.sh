@@ -39,10 +39,12 @@ resolve_latest_tag() {
         _eff_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$_latest_url") \
             || die "failed to resolve latest release from $_latest_url"
     else
+        # GNU Wget prints both HTTP "Location: <url>" and status "Location: <url> [following]".
+        # Strip everything from the first whitespace after the URL to discard "[following]".
         _eff_url=$(wget --max-redirect=10 --spider -S "$_latest_url" 2>&1 \
             | awk '/^[[:space:]]*[Ll]ocation:[[:space:]]*/ {
                 sub(/^[[:space:]]*[Ll]ocation:[[:space:]]*/, "")
-                sub(/\r$/, "")
+                sub(/[[:space:]].*$/, "")
                 url = $0
             } END { print url }')
         [ -n "$_eff_url" ] || die "failed to resolve latest release from $_latest_url"
@@ -107,6 +109,9 @@ install_file() {
     _mode=$1
     _src=$2
     _dest=$3
+    if [ -d "$_dest" ]; then
+        die "destination path is a directory: $_dest"
+    fi
     _dest_dir=$(dirname "$_dest")
     mkdir -p "$_dest_dir"
     _tmp_file=$(mktemp "$_dest_dir/.snag-install.XXXXXXXX")
@@ -149,9 +154,12 @@ main() {
     tar -xzf "$TMP_DIR/$tarball" -C "$TMP_DIR/extract"
 
     src_dir="$TMP_DIR/extract/snag-${version}-linux-${arch}"
+    ext_src_dir="$src_dir/gnome-shell/$EXT_UUID"
     [ -f "$src_dir/snag" ] || die "release archive is missing snag binary"
     [ -f "$src_dir/snag.desktop" ] || die "release archive is missing snag.desktop"
     [ -f "$src_dir/snag.svg" ] || die "release archive is missing snag.svg"
+    [ -f "$ext_src_dir/metadata.json" ] && [ -f "$ext_src_dir/extension.js" ] \
+        || die "release archive is missing GNOME Shell extension files"
 
     bin_dir=${XDG_BIN_HOME:-$HOME/.local/bin}
     data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -162,10 +170,9 @@ main() {
     install_file 755 "$src_dir/snag" "$bin_dir/snag"
     install_file 644 "$src_dir/snag.desktop" "$app_dir/snag.desktop"
     install_file 644 "$src_dir/snag.svg" "$icon_dir/snag.svg"
-    for ext_file in extension.js metadata.json popupShortcuts.js; do
-        [ -f "$src_dir/gnome-shell/$EXT_UUID/$ext_file" ] \
-            || die "release archive is missing GNOME Shell extension file $ext_file"
-        install_file 644 "$src_dir/gnome-shell/$EXT_UUID/$ext_file" "$ext_dir/$ext_file"
+    for ext_file in "$ext_src_dir"/*; do
+        [ -f "$ext_file" ] || continue
+        install_file 644 "$ext_file" "$ext_dir/${ext_file##*/}"
     done
 
     if command -v update-desktop-database >/dev/null 2>&1; then

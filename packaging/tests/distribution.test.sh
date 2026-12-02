@@ -6,6 +6,9 @@ set -eu
 export LC_ALL=C TZ=UTC
 
 root=$(pwd -P)
+# shellcheck source=packaging/common.sh
+. "$root/packaging/common.sh"
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/.snag-dist-test.XXXXXXXX")
 gnupg_homes=""
 
@@ -33,20 +36,19 @@ assert_file_eq() {
     cmp -s "$1" "$2" || fail "file mismatch: $1 != $2"
 }
 
-version=$(awk '
-    /^\[workspace\.package\]/ { in_section = 1; next }
-    /^\[/ { in_section = 0 }
-    in_section && /^version[[:space:]]*=/ {
-        sub(/^[^"]*"/, "")
-        sub(/".*$/, "")
-        print
-        exit
-    }
-' "$root/Cargo.toml")
-[ -n "$version" ] || fail "could not read version from Cargo.toml"
+version=$(snag_workspace_version)
+[ -n "$version" ] || fail "could not read version from Cargo"
+
+# Verify SemVer pre-release to Debian version mapping sorts below the final release.
+rc_deb_ver=$(snag_deb_version "1.0.0-rc.1")
+assert_eq "$rc_deb_ver" "1.0.0~rc.1" "pre-release Debian version mapping"
+dpkg --validate-version "$rc_deb_ver" || fail "invalid Debian version $rc_deb_ver"
+dpkg --compare-versions "$rc_deb_ver" lt "1.0.0" || fail "pre-release must sort below 1.0.0"
+assert_eq "$(snag_deb_version "0.1.0")" "0.1.0" "stable Debian version mapping"
 
 # 1. Shell syntax and workflow YAML validation.
 for script in \
+    packaging/common.sh \
     packaging/build-deb.sh \
     packaging/build-tarball.sh \
     packaging/build-apt-repo.sh \
@@ -66,11 +68,14 @@ jobs = doc["jobs"]
 assert set(jobs.keys()) == {"build", "release", "apt-repo"}
 runners = {entry["runner"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
 assert runners == {"ubuntu-22.04", "ubuntu-22.04-arm"}
-assert jobs["apt-repo"]["concurrency"]["group"] == "gh-pages"
+apt_job = jobs["apt-repo"]
+assert "concurrency" not in apt_job
+assert apt_job["permissions"]["pages"] == "write"
+assert any("pages/builds" in step.get("run", "") for step in apt_job["steps"])
 PY
-printf 'ok: shell syntax and release workflow YAML\n'
+printf 'ok: shell syntax, version mapping, and release workflow YAML\n'
 
-# 2. Reproducible tarball build and contents.
+# 2. Reproducible tarball build, permissions, third-party notices, and arch mismatch guard.
 dummy_bin="$work/snag-dummy"
 cat > "$dummy_bin" <<'EOF'
 #!/bin/sh
@@ -91,9 +96,10 @@ sum1=$(sha256sum "$tb1" | awk '{print $1}')
 sum2=$(sha256sum "$tb2" | awk '{print $1}')
 assert_eq "$sum1" "$sum2" "tarball reproducibility"
 
-uuid="snag-window-bounds@andreiilie.github.io"
+uuid="$SNAG_GNOME_EXT_UUID"
 expected_entries="snag-${version}-linux-x86_64/
 snag-${version}-linux-x86_64/LICENSE
+snag-${version}-linux-x86_64/THIRD_PARTY_NOTICES
 snag-${version}-linux-x86_64/gnome-shell/
 snag-${version}-linux-x86_64/gnome-shell/${uuid}/
 snag-${version}-linux-x86_64/gnome-shell/${uuid}/extension.js
@@ -104,9 +110,32 @@ snag-${version}-linux-x86_64/snag.desktop
 snag-${version}-linux-x86_64/snag.svg"
 actual_entries=$(tar -tzf "$tb1")
 assert_eq "$actual_entries" "$expected_entries" "tarball contents"
-printf 'ok: reproducible release tarballs\n'
 
-# 3. Signed APT repository generation, multi-version pool, gpgv, and real apt-get update.
+# Verify archive file permissions and ownership, plus third-party notices content.
+tar_list=$(tar -tvzf "$tb1")
+printf '%s\n' "$tar_list" | grep -q "^-rwxr-xr-x 0/0 .* snag-${version}-linux-x86_64/snag$" \
+    || fail "archived snag binary must be 0755 owned by 0/0"
+printf '%s\n' "$tar_list" | grep -q "^-rw-r--r-- 0/0 .* snag-${version}-linux-x86_64/snag.desktop$" \
+    || fail "archived snag.desktop must be 0644 owned by 0/0"
+printf '%s\n' "$tar_list" | grep -q "^-rw-r--r-- 0/0 .* snag-${version}-linux-x86_64/THIRD_PARTY_NOTICES$" \
+    || fail "archived THIRD_PARTY_NOTICES must be 0644 owned by 0/0"
+
+tar -xOzf "$tb1" "snag-${version}-linux-x86_64/THIRD_PARTY_NOTICES" | grep -q "tiny-skia" \
+    || fail "THIRD_PARTY_NOTICES must include tiny-skia notice"
+
+# Passing --arch different from host without --binary must fail cleanly.
+host_arch=$(snag_host_arch)
+if [ "$host_arch" = "x86_64" ]; then
+    other_arch="aarch64"
+else
+    other_arch="x86_64"
+fi
+if sh "$root/packaging/build-tarball.sh" --arch "$other_arch" --out-dir "$work/tb-bad" >/dev/null 2>&1; then
+    fail "build-tarball.sh should reject --arch $other_arch without --binary on $host_arch"
+fi
+printf 'ok: reproducible release tarballs, permissions, third-party notices, and arch guard\n'
+
+# 3. Signed APT repository generation, canonical naming, SHA256 digest, atomic failure safety, and apt-get.
 make_mock_deb() {
     deb_ver=$1
     deb_arch=$2
@@ -128,7 +157,8 @@ EOF
         --build "$pkg_dir" "$deb_out" >/dev/null
 }
 
-deb_v1_amd64="$work/snag_0.1.0_amd64.deb"
+# Intentionally use a non-canonical input filename (snag.deb) to verify canonical pool naming.
+deb_v1_amd64="$work/snag.deb"
 deb_v1_arm64="$work/snag_0.1.0_arm64.deb"
 deb_v2_amd64="$work/snag_0.2.0_amd64.deb"
 make_mock_deb "0.1.0" "amd64" "$deb_v1_amd64"
@@ -153,17 +183,25 @@ EOF
 nopass_key=$(GNUPGHOME="$gpg_nopass" gpg --batch --armor --export-secret-keys)
 
 apt_repo="$work/apt-repo"
-APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
+# Inherited SOURCE_DATE_EPOCH must not override Release Date:.
+SOURCE_DATE_EPOCH=0 APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
     --repo-dir "$apt_repo" "$deb_v1_amd64" "$deb_v1_arm64"
+if grep -q '^Date: .* 1970 ' "$apt_repo/dists/stable/Release"; then
+    fail "build-apt-repo.sh must not use SOURCE_DATE_EPOCH for Release Date"
+fi
+
 # Second release preserves prior .deb in pool/ and Packages.
 APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
     --repo-dir "$apt_repo" "$deb_v2_amd64"
 
 [ -f "$apt_repo/.nojekyll" ] || fail "missing .nojekyll"
 [ -s "$apt_repo/snag.gpg" ] || fail "missing snag.gpg"
-[ -f "$apt_repo/pool/main/s/snag/snag_0.1.0_amd64.deb" ] || fail "v1 amd64 deb missing from pool"
+[ -f "$apt_repo/pool/main/s/snag/snag_0.1.0_amd64.deb" ] || fail "v1 amd64 deb missing canonical name in pool"
 [ -f "$apt_repo/pool/main/s/snag/snag_0.2.0_amd64.deb" ] || fail "v2 amd64 deb missing from pool"
 [ -f "$apt_repo/pool/main/s/snag/snag_0.1.0_arm64.deb" ] || fail "v1 arm64 deb missing from pool"
+
+grep -q '^Hash: SHA256$' "$apt_repo/dists/stable/InRelease" \
+    || fail "InRelease must be signed with SHA256 digest"
 
 gpgv --keyring "$apt_repo/snag.gpg" \
     "$apt_repo/dists/stable/Release.gpg" "$apt_repo/dists/stable/Release" >/dev/null 2>&1 \
@@ -215,7 +253,7 @@ policy=$(apt-cache \
 printf '%s\n' "$policy" | grep -q 'Candidate: 0\.2\.0' || fail "apt-cache did not select 0.2.0"
 printf '%s\n' "$policy" | grep -q '0\.1\.0' || fail "apt-cache did not retain 0.1.0"
 
-# Passphrase-protected key test + missing/wrong passphrase failure.
+# Passphrase-protected key test + failed update leaves existing signed repo intact.
 gpg_pass="$work/gpg-pass"
 mkdir -p "$gpg_pass"
 chmod 700 "$gpg_pass"
@@ -240,25 +278,37 @@ APT_GPG_PRIVATE_KEY="$pass_key" APT_GPG_PASSPHRASE="test-secret-pass" \
 gpgv --keyring "$apt_repo_pass/snag.gpg" "$apt_repo_pass/dists/stable/InRelease" >/dev/null 2>&1 \
     || fail "gpgv failed on passphrase-signed InRelease"
 
+# Updating the same existing repo with a wrong passphrase must fail without corrupting it.
 if APT_GPG_PRIVATE_KEY="$pass_key" APT_GPG_PASSPHRASE="wrong-pass" \
-    sh "$root/packaging/build-apt-repo.sh" --repo-dir "$work/apt-bad-pass" "$deb_v1_amd64" \
+    sh "$root/packaging/build-apt-repo.sh" --repo-dir "$apt_repo_pass" "$deb_v2_amd64" \
     >/dev/null 2>&1; then
     fail "build-apt-repo.sh should fail with wrong passphrase"
 fi
+gpgv --keyring "$apt_repo_pass/snag.gpg" "$apt_repo_pass/dists/stable/InRelease" >/dev/null 2>&1 \
+    || fail "existing InRelease corrupted after failed signing"
+gpgv --keyring "$apt_repo_pass/snag.gpg" \
+    "$apt_repo_pass/dists/stable/Release.gpg" "$apt_repo_pass/dists/stable/Release" >/dev/null 2>&1 \
+    || fail "existing Release corrupted after failed signing"
+[ ! -f "$apt_repo_pass/pool/main/s/snag/snag_0.2.0_amd64.deb" ] \
+    || fail "failed update leaked v2 deb into existing pool"
 
+# Reject unrequested --key-file flag and missing APT_GPG_PRIVATE_KEY.
+if APT_GPG_PRIVATE_KEY="$nopass_key" sh "$root/packaging/build-apt-repo.sh" \
+    --repo-dir "$work/apt-bad-opt" --key-file /dev/null "$deb_v1_amd64" >/dev/null 2>&1; then
+    fail "build-apt-repo.sh should reject --key-file"
+fi
 if (unset APT_GPG_PRIVATE_KEY; sh "$root/packaging/build-apt-repo.sh" \
     --repo-dir "$work/apt-nokey" "$deb_v1_amd64" >/dev/null 2>&1); then
     fail "build-apt-repo.sh should fail without signing key"
 fi
-printf 'ok: signed APT repository and apt-get verification\n'
+printf 'ok: signed APT repository, atomic signing safety, and apt-get verification\n'
 
-# 4. install.sh end-to-end (fresh install, atomic upgrade, checksum mismatch, unsupported arch, wget).
-host_arch=$(uname -m)
-case "$host_arch" in
-    x86_64|amd64) mapped_arch=x86_64; tb_host=$tb1 ;;
-    aarch64|arm64) mapped_arch=aarch64; tb_host=$tb_arm ;;
-    *) fail "unexpected host arch $host_arch" ;;
-esac
+# 4. install.sh end-to-end (fresh install, atomic upgrade, dir guard, checksum, wget [following], arch guard).
+if [ "$host_arch" = "x86_64" ]; then
+    tb_host=$tb1
+else
+    tb_host=$tb_arm
+fi
 
 release_dir="$work/fake-release"
 mkdir -p "$release_dir"
@@ -323,11 +373,13 @@ for f in extension.js metadata.json popupShortcuts.js; do
         "$root/packaging/gnome-shell/$uuid/$f"
 done
 
-# Ensure temp directory was cleaned up.
 leftovers=$(find "$user_tmp" -mindepth 1)
 assert_eq "$leftovers" "" "install.sh left temporary files behind"
 
-# Upgrade path: replace existing binary atomically with v2 content.
+# Atomic upgrade test: keep a hard link to the v1 inode to prove it is NOT overwritten in place.
+ln "$user_home/.local/bin/snag" "$user_home/.local/bin/snag-v1-hardlink"
+old_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
+
 dummy_bin_v2="$work/snag-dummy-v2"
 cat > "$dummy_bin_v2" <<'EOF'
 #!/bin/sh
@@ -335,7 +387,7 @@ printf 'snag-dummy-v2\n'
 EOF
 chmod 755 "$dummy_bin_v2"
 tb_v2=$(SOURCE_DATE_EPOCH=1700000001 sh "$root/packaging/build-tarball.sh" \
-    --binary "$dummy_bin_v2" --arch "$mapped_arch" --out-dir "$work/tb_v2")
+    --binary "$dummy_bin_v2" --arch "$host_arch" --out-dir "$work/tb_v2")
 cp -f "$tb_v2" "$release_dir/"
 (cd "$release_dir" && sha256sum "$(basename "$tb_v2")" > SHA256SUMS)
 
@@ -347,7 +399,27 @@ FAKE_RELEASE_DIR="$release_dir" \
 FAKE_RELEASE_VERSION="$version" \
 PATH="$stub_bin:$PATH" \
 sh < "$root/install.sh" >/dev/null
+
+new_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
+[ "$old_inode" != "$new_inode" ] || fail "upgrade overwrote binary in place instead of atomic rename"
+assert_eq "$("$user_home/.local/bin/snag-v1-hardlink")" "snag-dummy-v1" "old inode modified during upgrade"
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "upgraded binary execution"
+
+# Existing directory at destination path must fail cleanly without dropping temp files inside it.
+dir_home="$work/dir-dest-home"
+mkdir -p "$dir_home/.local/bin/snag"
+if HOME="$dir_home" \
+    XDG_BIN_HOME="$dir_home/.local/bin" \
+    XDG_DATA_HOME="$dir_home/.local/share" \
+    TMPDIR="$user_tmp" \
+    FAKE_RELEASE_DIR="$release_dir" \
+    FAKE_RELEASE_VERSION="$version" \
+    PATH="$stub_bin:$PATH" \
+    sh < "$root/install.sh" >/dev/null 2>&1; then
+    fail "install.sh should fail when destination binary path is a directory"
+fi
+dir_contents=$(find "$dir_home/.local/bin/snag" -mindepth 1)
+assert_eq "$dir_contents" "" "install.sh placed a file inside destination directory"
 
 # Checksum mismatch must fail and leave existing binary intact.
 printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' \
@@ -364,11 +436,11 @@ if HOME="$user_home" \
 fi
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "binary preserved after checksum failure"
 
-# Restore valid SHA256SUMS and test wget fallback (without curl on PATH).
+# Restore valid SHA256SUMS and test wget fallback including GNU Wget's "[following]" status line.
 (cd "$release_dir" && sha256sum "$(basename "$tb_v2")" > SHA256SUMS)
 wget_bin="$work/wget-bin"
 mkdir -p "$wget_bin"
-for tool in sh awk chmod cp dirname mkdir mktemp mv rm sha256sum tar uname gzip; do
+for tool in sh awk basename chmod cp dirname mkdir mktemp mv rm sha256sum tar uname gzip; do
     ln -s "$(command -v "$tool")" "$wget_bin/$tool"
 done
 cat > "$wget_bin/wget" <<'EOF'
@@ -389,6 +461,8 @@ done
 if [ "$spider" -eq 1 ]; then
     printf '  Location: https://github.com/AndreiIlie/snag/releases/tag/v%s\r\n' \
         "$FAKE_RELEASE_VERSION" >&2
+    printf 'Location: https://github.com/AndreiIlie/snag/releases/tag/v%s [following]\n' \
+        "$FAKE_RELEASE_VERSION" >&2
     exit 0
 fi
 name=${url##*/}
@@ -406,7 +480,7 @@ PATH="$wget_bin" \
 sh < "$root/install.sh" >/dev/null
 assert_eq "$("$wget_home/.local/bin/snag")" "snag-dummy-v2" "wget fallback install"
 
-# Unsupported architecture must fail cleanly.
+# Unsupported architecture must fail specifically at the architecture check.
 bad_arch_bin="$work/bad-arch-bin"
 mkdir -p "$bad_arch_bin"
 cat > "$bad_arch_bin/uname" <<'EOF'
@@ -418,9 +492,15 @@ else
 fi
 EOF
 chmod 755 "$bad_arch_bin/uname"
-if HOME="$user_home" PATH="$bad_arch_bin:$stub_bin:$PATH" sh < "$root/install.sh" >/dev/null 2>&1; then
-    fail "install.sh should reject unsupported architecture i686"
-fi
+arch_err=$(
+    HOME="$user_home" \
+    FAKE_RELEASE_DIR="$release_dir" \
+    FAKE_RELEASE_VERSION="$version" \
+    PATH="$bad_arch_bin:$stub_bin:$PATH" \
+    sh < "$root/install.sh" 2>&1 >/dev/null || true
+)
+printf '%s\n' "$arch_err" | grep -q 'unsupported architecture: i686' \
+    || fail "expected unsupported architecture error, got: $arch_err"
 
-printf 'ok: install.sh fresh install, atomic upgrade, checksum verification, wget fallback, arch guard\n'
+printf 'ok: install.sh fresh install, atomic upgrade, dir guard, checksum, wget fallback, arch guard\n'
 printf 'ALL DISTRIBUTION TESTS PASSED\n'
