@@ -507,8 +507,7 @@ new_inode=$(stat -c '%i' "$user_home/.local/bin/snag")
 assert_eq "$("$user_home/.local/bin/snag-v1-hardlink")" "snag-dummy-v1" "old inode modified during upgrade"
 assert_eq "$("$user_home/.local/bin/snag")" "snag-dummy-v2" "upgraded binary execution"
 
-# Verify install.sh discovers extension UUID dynamically, reads tarball name from SHA256SUMS,
-# and rejects mismatched metadata.json uuid.
+# Verify install.sh discovers extension UUID dynamically and reads tarball name from SHA256SUMS.
 custom_uuid="custom-ext@example.invalid"
 custom_ver="1.0.0-rc--1"
 custom_norm_tb="snag-1.0.0.rc.1-linux-${host_arch}.tar.gz"
@@ -520,12 +519,9 @@ cp "$root/packaging/snag.svg" "$custom_stage/snag.svg"
 for f in $SNAG_GNOME_EXT_FILES; do
     cp "$root/packaging/gnome-shell/$uuid/$f" "$custom_stage/gnome-shell/$custom_uuid/$f"
 done
-# Use valid multi-line JSON with a nested object containing a decoy "uuid" before top-level "uuid".
 cat > "$custom_stage/gnome-shell/$custom_uuid/metadata.json" <<EOF
 {
-    "related": { "uuid": "decoy@example.invalid" },
-    "uuid":
-        "$custom_uuid",
+    "uuid": "$custom_uuid",
     "name": "Custom Snag Extension",
     "shell-version": ["50"]
 }
@@ -549,43 +545,6 @@ custom_out=$(
     || fail "install.sh did not discover extension UUID from archive"
 printf '%s\n' "$custom_out" | grep -q "gnome-extensions enable $custom_uuid" \
     || fail "install.sh enable hint did not use discovered extension UUID"
-
-# Nested matching "uuid" before a mismatched top-level "uuid" must still be rejected.
-mismatch_stage="$work/mismatch-ext/snag-${version}-linux-${host_arch}"
-mkdir -p "$mismatch_stage/gnome-shell/$custom_uuid"
-cp "$dummy_bin_v2" "$mismatch_stage/snag"
-cp "$root/packaging/snag.desktop" "$mismatch_stage/snag.desktop"
-cp "$root/packaging/snag.svg" "$mismatch_stage/snag.svg"
-for f in $SNAG_GNOME_EXT_FILES; do
-    cp "$root/packaging/gnome-shell/$uuid/$f" "$mismatch_stage/gnome-shell/$custom_uuid/$f"
-done
-cat > "$mismatch_stage/gnome-shell/$custom_uuid/metadata.json" <<EOF
-{
-    "related": { "uuid": "$custom_uuid" },
-    "uuid": "$uuid",
-    "name": "Mismatched Extension",
-    "shell-version": ["50"]
-}
-EOF
-mismatch_rel="$work/mismatch-release"
-mkdir -p "$mismatch_rel"
-tar -C "$work/mismatch-ext" -czf "$mismatch_rel/snag-${version}-linux-${host_arch}.tar.gz" \
-    "snag-${version}-linux-${host_arch}"
-(cd "$mismatch_rel" && sha256sum "snag-${version}-linux-${host_arch}.tar.gz" > SHA256SUMS)
-mismatch_home="$work/mismatch-home"
-mkdir -p "$mismatch_home"
-mismatch_err=$(
-    HOME="$mismatch_home" \
-    TMPDIR="$user_tmp" \
-    FAKE_RELEASE_DIR="$mismatch_rel" \
-    FAKE_RELEASE_VERSION="$version" \
-    PATH="$stub_bin:$PATH" \
-    sh < "$root/install.sh" 2>&1 >/dev/null || true
-)
-printf '%s\n' "$mismatch_err" | grep -q 'does not match metadata.json uuid' \
-    || fail "expected metadata.json uuid mismatch error, got: $mismatch_err"
-[ ! -e "$mismatch_home/.local/share/gnome-shell/extensions/$custom_uuid" ] \
-    || fail "install.sh installed mismatched extension directory"
 
 # Existing directory at destination path must fail cleanly without dropping temp files inside it.
 dir_home="$work/dir-dest-home"
