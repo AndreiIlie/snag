@@ -92,13 +92,21 @@ import sys, yaml
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = yaml.safe_load(fh)
 assert doc["name"] == "Release"
+assert doc["permissions"] == {"contents": "read"}
 on_block = doc.get("on", doc.get(True))
 assert "v*" in on_block["push"]["tags"]
 jobs = doc["jobs"]
 assert set(jobs.keys()) == {"build", "release", "apt-repo"}
+assert "permissions" not in jobs["build"]
+build_checkouts = [
+    step for step in jobs["build"]["steps"] if step.get("uses", "").startswith("actions/checkout@")
+]
+assert len(build_checkouts) == 1
+assert build_checkouts[0].get("with", {}).get("persist-credentials") is False
 runners = {entry["runner"] for entry in jobs["build"]["strategy"]["matrix"]["include"]}
 assert runners == {"ubuntu-22.04", "ubuntu-22.04-arm"}
 assert any("build-tarball.sh --binary" in step.get("run", "") for step in jobs["build"]["steps"])
+assert jobs["release"]["permissions"] == {"contents": "write"}
 assert any("sed -E" in step.get("run", "") and "SHA256SUMS" in step.get("run", "") for step in jobs["release"]["steps"])
 assert any("--json assets" in step.get("run", "") for step in jobs["release"]["steps"])
 apt_job = jobs["apt-repo"]
@@ -107,7 +115,12 @@ assert apt_job["concurrency"] == {
     "cancel-in-progress": False,
     "queue": "max",
 }
-assert apt_job["permissions"]["pages"] == "write"
+assert apt_job["permissions"] == {"contents": "write", "pages": "write"}
+apt_checkouts = [
+    step for step in apt_job["steps"] if step.get("uses", "").startswith("actions/checkout@")
+]
+assert len(apt_checkouts) == 1
+assert apt_checkouts[0].get("with", {}).get("persist-credentials") is not False
 assert any("pages/builds" in step.get("run", "") for step in apt_job["steps"])
 PY
 printf 'ok: shell syntax, version mapping, extension inventory, and release workflow YAML\n'
