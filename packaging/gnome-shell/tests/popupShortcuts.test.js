@@ -337,8 +337,10 @@ class Session {
     /** A grab in another mode, such as the Overview's or a system dialog's. */
     grab(mode) {
         const {Main} = this;
-        Main.modalActorFocusStack.push({actor: {}, grab: {}, actionMode: Main.actionMode});
+        const actor = {};
+        Main.modalActorFocusStack.push({actor, grab: {}, actionMode: Main.actionMode});
         Main.actionMode = mode;
+        return actor;
     }
 
     open(actor) {
@@ -633,7 +635,7 @@ test('an earlier press of the same key does not identify a later one', () => {
     assertEqual(session.display.activations.length, 1, 'activations');
 });
 
-test('shortcuts outside popups keep their native handling', () => {
+test('shortcuts on the desktop keep their native handling', () => {
     const session = new Session();
     const path = session.custom('custom0', '<Shift><Super>s');
     const lockscreenPath = session.custom('custom1', '<Shift><Super>x', 'snag', true);
@@ -641,11 +643,101 @@ test('shortcuts outside popups keep their native handling', () => {
     session.enable();
     assertEqual(session.press('s', SHIFT | MOD4), 'native', 'normal mode');
     assertEqual(session.press('x', SHIFT | MOD4), 'native', 'enabled on the lock screen');
-    session.Main.actionMode = ActionMode.OVERVIEW;
-    assertEqual(session.press('s', SHIFT | MOD4), 'native', 'overview');
-    const expected = [actions[path], actions[lockscreenPath], actions[path]];
-    assertEqual(activations(session), expected, 'activations');
+    assertEqual(activations(session), [actions[path], actions[lockscreenPath]], 'activations');
     assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'no handoff');
+});
+
+test('a press in the Overview runs natively and hands it to the first overlay', () => {
+    const session = new Session();
+    const path = session.custom('custom0', '<Shift><Super>s');
+    const actions = session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    assertEqual(session.press('s', SHIFT | MOD4), 'native', 'press');
+    assertEqual(activations(session), [actions[path]], 'one native activation');
+    session.bus.launched(daemonOwner, 190);
+    const overlay = session.map(190);
+    session.map(190);
+    assertEqual(session.activated, [overlay], 'handoff to the first overlay');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff finished');
+});
+
+test('other windows, launches and senders never leave the Overview', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    session.press('s', SHIFT | MOD4);
+    session.map(0);
+    session.bus.launched(':1.99', 191);
+    session.map(191);
+    session.bus.launched(daemonOwner, 192);
+    session.map(193);
+    session.map(192, {name: 'org.gnome.Terminal', title: 'Terminal'});
+    session.map(192, {client: 1});
+    assertEqual(session.activated.length, 0, 'no handoff to other windows');
+    const overlay = session.map(192);
+    assertEqual(session.activated, [overlay], 'handoff to the overlay');
+});
+
+test('closing the Overview before the overlay maps drops the handoff', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    const overview = session.enable().grab(ActionMode.OVERVIEW);
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 200);
+    session.close(overview);
+    session.map(200);
+    assertEqual(session.activated.length, 0, 'no activation');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff dropped');
+});
+
+test('a menu opened over the Overview after the press keeps its input', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    session.press('s', SHIFT | MOD4);
+    session.bus.launched(daemonOwner, 210);
+    const menu = session.openMenu();
+    session.map(210);
+    assertEqual([menu.closed, session.activated.length], [0, 0], 'menu untouched');
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handoff dropped');
+});
+
+test('other or ambiguous shortcuts in the Overview arm nothing', () => {
+    const session = new Session();
+    session.register('<Shift><Super>s', launcher, ':1.99');
+    session.custom('custom0', '<Shift><Super>s');
+    session.custom('custom1', '<Shift><Super>x', 'gnome-terminal');
+    session.custom('custom2', '<Control>F9', 'sh -c snag');
+    session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    assertEqual(session.press('s', SHIFT | MOD4), 'native', 'another registrant');
+    assertEqual(session.press('x', SHIFT | MOD4), 'native', 'another command');
+    assertEqual(session.press('F9', CONTROL), 'native', 'Snag through a shell');
+
+    const ambiguous = new Session();
+    ambiguous.custom('custom0', '<Shift><Super>s');
+    ambiguous.custom('custom1', '<Shift><Super>odiaeresis', 'gnome-terminal');
+    ambiguous.startDaemon();
+    ambiguous.enable().grab(ActionMode.OVERVIEW);
+    assertEqual(ambiguous.press('s', SHIFT | MOD4), 'native', 'unresolved competitor');
+    const handlers = [session, ambiguous].map(each => each.bus.subscriptions.size +
+        each.mapHandlers);
+    assertEqual(handlers, [0, 0], 'no handoff');
+});
+
+test('a Snag shortcut enabled on the lock screen also leaves the Overview', () => {
+    const session = new Session();
+    const path = session.custom('custom0', '<Shift><Super>s', 'snag', true);
+    const actions = session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    session.display.onActivate = () => session.bus.launched(daemonOwner, 220);
+    assertEqual(session.press('s', SHIFT | MOD4), 'native', 'press');
+    assertEqual(activations(session), [actions[path]], 'one native activation');
+    const overlay = session.map(220);
+    assertEqual(session.activated, [overlay], 'handoff');
 });
 
 test('autorepeat presses stay with GNOME', () => {
@@ -1016,6 +1108,19 @@ test('disable removes the filter, hook and pending handoff', () => {
     assertEqual(session.shortcuts._observed, null, 'no observation after disable');
     const after = [menu.closed, session.activated.length, session.display.activations.length];
     assertEqual(after, [0, 0, 1], 'no handoff after disable');
+});
+
+test('disable removes a pending Overview handoff', () => {
+    const session = new Session();
+    session.custom('custom0', '<Shift><Super>s');
+    session.startDaemon();
+    session.enable().grab(ActionMode.OVERVIEW);
+    session.press('s', SHIFT | MOD4);
+    session.shortcuts.destroy();
+    assertEqual(session.bus.subscriptions.size + session.mapHandlers, 0, 'handlers');
+    session.bus.launched(daemonOwner, 230);
+    session.map(230);
+    assertEqual(session.activated.length, 0, 'no handoff after disable');
 });
 
 let failed = 0;

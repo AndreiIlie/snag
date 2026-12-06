@@ -37,7 +37,9 @@ function runsSnag(command) {
 
 /**
  * Runs Snag's custom shortcut while a Shell menu, app folder or the screenshot UI holds input,
- * then hands that input to the first overlay window of a Snag process the shortcut launches.
+ * then hands that input to the first overlay window of a Snag process the shortcut launches. A
+ * press in the Activities Overview, which Shell runs itself, likewise leaves the Overview for that
+ * window.
  */
 export class PopupShortcuts {
     /**
@@ -48,10 +50,11 @@ export class PopupShortcuts {
         this._shell = shell;
         this._observed = null;
         this._pending = null;
-        const {Clutter, Shell} = shell;
+        const {Clutter, Main, Shell} = shell;
         const {NORMAL, OVERVIEW, ALL, LOGIN_SCREEN} = Shell.ActionMode;
         // The Settings Daemon registers custom shortcuts with one of these modes. Shell filters
         // the first in popups but runs the second, used for shortcuts enabled on the lock screen.
+        // It runs both in the Overview.
         this._launcherModes = NORMAL | OVERVIEW;
         this._lockScreenModes = (ALL & ~LOGIN_SCREEN) >>> 0;
         // Mutter reports the binding of each key press here before Shell filters or runs it.
@@ -63,10 +66,12 @@ export class PopupShortcuts {
                 keycode: event.get_key_code(),
                 time: event.get_time_us(),
             } : null;
-            // A Snag shortcut enabled on the lock screen still runs in popups, so only watch for
-            // the overlay its launch maps.
-            const press = this._observed &&
-                this._snagPress(this._observed, event, this._lockScreenModes);
+            // A Snag shortcut enabled on the lock screen still runs in popups, and either kind runs
+            // in the Overview, so only watch for the overlay its launch maps.
+            const observed = this._observed;
+            const overview = Main.actionMode === OVERVIEW;
+            const press = observed && (this._snagPress(observed, event, this._lockScreenModes) ??
+                (overview ? this._snagPress(observed, event, this._launcherModes) : null));
             if (press)
                 this._arm(press);
             return true;
@@ -100,26 +105,42 @@ export class PopupShortcuts {
     }
 
     /**
-     * The popup and Settings Daemon action of a press of Snag's shortcut whose action Shell
-     * allows in the given modes, or null.
+     * What holds input and the Settings Daemon action of a press of Snag's shortcut whose action
+     * Shell allows in the given modes, or null.
      */
     _snagPress({keycode, mask}, event, modes) {
-        const {Clutter, Main, Meta, Shell, global} = this._shell;
-        // Only popups qualify, and the lock screen keeps GNOME's own handling.
-        if (Main.actionMode !== Shell.ActionMode.POPUP || Main.sessionMode.isLocked ||
-            event.get_flags() & Clutter.EventFlags.FLAG_REPEATED)
+        const {Clutter, Main, Meta, global} = this._shell;
+        // Only popups and the Overview qualify, and the lock screen keeps GNOME's own handling.
+        if (Main.sessionMode.isLocked || event.get_flags() & Clutter.EventFlags.FLAG_REPEATED)
             return null;
-        const popups = this._popups(modes);
+        const input = this._input(modes);
         const action = global.display.get_keybinding_action(keycode, mask);
         const {shellDBusService} = Main;
         const sender = shellDBusService._grabbedAccelerators.get(action);
         const daemonOwner = shellDBusService._senderChecker._allowlistMap.get(daemon);
         const allowed = Main.wm._allowedKeybindings[Meta.external_binding_name_for_action(action)];
-        if (!popups || !sender || sender !== daemonOwner || allowed >>> 0 !== modes)
+        if (!input || !sender || sender !== daemonOwner || allowed >>> 0 !== modes)
             return null;
         const candidates = this._candidates(modes === this._lockScreenModes);
         const owner = this._owner(candidates, keycode, mask);
-        return owner?.snag ? {popups, sender, action} : null;
+        return owner?.snag ? {...input, sender, action} : null;
+    }
+
+    /**
+     * The modal record holding input, to watch until the overlay maps, and the popups to dismiss
+     * then: in popup mode the popups from _popups and the top one's record, and in the Overview its
+     * own record and none. Null in any other mode.
+     */
+    _input(modes) {
+        const {Main, Shell} = this._shell;
+        const {POPUP, OVERVIEW} = Shell.ActionMode;
+        if (Main.actionMode === OVERVIEW) {
+            // The Overview's grab set this mode, so its record is on top.
+            const record = Main.modalActorFocusStack.at(-1);
+            return record ? {record, popups: []} : null;
+        }
+        const popups = Main.actionMode === POPUP ? this._popups(modes) : null;
+        return popups && {record: popups[0].record, popups};
     }
 
     /**
@@ -236,11 +257,11 @@ export class PopupShortcuts {
 
     /**
      * Collects the processes the Settings Daemon launches from now on, until one of them maps a
-     * Snag overlay or the popup closes. Another press in the same popup keeps collecting.
+     * Snag overlay or the popup or Overview closes. Another press in the same popup or Overview
+     * keeps collecting.
      */
-    _arm({popups, sender}) {
+    _arm({record, popups, sender}) {
         const {bus, global} = this._shell;
-        const [{record}] = popups;
         if (this._pending?.record === record && this._pending.sender === sender)
             return;
         this._clearPending();
@@ -270,6 +291,7 @@ export class PopupShortcuts {
             if (stack.at(-1) === popup)
                 dismiss();
         }
+        // Activating the window also hides the Overview.
         Main.activateWindow(window);
     }
 
